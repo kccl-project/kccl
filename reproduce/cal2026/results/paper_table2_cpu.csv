@@ -1,0 +1,7 @@
+operation,direct_ns,haccl_ns,overhead_pct,n_runs
+memcpy 1KB,6.20,6.50,4.8034,5
+memcpy 1MB,11681.09,11735.24,0.4636,5
+memcpy 128MB,4034985.68,4032481.58,-0.0621,5
+atomic_fetch_add,4.46,4.80,7.6647,5
+Spin-poll wait,19.18,20.31,5.9014,5
+PingPong RTT (CPU shm),175.14,150.25,-14.2125,5

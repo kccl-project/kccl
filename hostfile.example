@@ -1,0 +1,12 @@
+# Example Open MPI hostfile for the two-node benchmarks.
+#
+# Copy this file to `hostfile`, replace the entries with the hostnames or IP
+# addresses of your nodes, and point the scripts at it with KCCL_HOSTFILE.
+# Use the address of the interface you want MPI's bootstrap traffic to use
+# (for example the IPoIB interface), not a docker/loopback interface.
+#
+#   cp hostfile.example hostfile
+#   export KCCL_HOSTFILE=$PWD/hostfile
+#
+node0 slots=4
+node1 slots=4

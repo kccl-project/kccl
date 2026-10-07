@@ -1,0 +1,29 @@
+# vLLM 0.8.5 (V1 engine) -- the environment the KCCL vLLM backend was validated with.
+#
+#   <venv>/bin/pip install -r requirements-vllm-0.8.5.txt
+#
+# Every pin below is load-bearing.
+#
+#   vllm==0.8.5      0.8.0 is the first V1-by-default release but pins
+#                    xgrammar==0.1.16, which was yanked from PyPI -- it
+#                    cannot be installed at all.  0.8.5 pins 0.1.18 and
+#                    still brings torch 2.6.0+cu124.
+#
+#   transformers<5   0.8.5's own pin is a lower bound (>=4.51.1), so pip
+#                    happily installs 5.x, which breaks the LLaMA tokenizer.
+#
+#   click<8.2        8.2+ makes `ray start` die with
+#                    "ValueError: ... is not a valid Sentinel".
+#                    Required for the 2-node configuration.
+#
+#   setuptools<81    81 removed pkg_resources, which vLLM V1's Ray
+#                    compiled-graph check imports.
+#                    Required for the 2-node configuration.
+#
+# torch is NOT pinned here: vllm==0.8.5 already pins torch 2.6.0+cu124,
+# which is the CUDA 12.4 runtime this driver (550.x) supports.
+
+vllm==0.8.5
+transformers<5
+click<8.2
+setuptools<81

@@ -1,0 +1,46 @@
+# Build trees
+build/
+build*/
+cmake-build-*/
+
+# CMake artifacts
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+CTestTestfile.cmake
+Makefile
+compile_commands.json
+
+# Compiled objects and libraries
+*.o
+*.a
+*.so
+*.so.*
+*.dylib
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Benchmark output
+results/
+*.csv
+*.log
+
+# Editor / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# Site-specific files
+hostfile
+
+# Recorded paper-reproduction results are part of the repository
+!reproduce/cal2026/results/
+!reproduce/cal2026/results/**
+!reproduce/cal2026/figures/
+!reproduce/cal2026/figures/**

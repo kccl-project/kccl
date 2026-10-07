@@ -1,0 +1,114 @@
+cmake_minimum_required(VERSION 3.18)
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Test: 8 primitives unit test (CPU plugin)
+# ─────────────────────────────────────────────────────────────────────────────
+add_executable(test_primitives test_primitives.c)
+target_link_libraries(test_primitives PRIVATE kccl kccl_plugin_cpu)
+target_include_directories(test_primitives PRIVATE ${CMAKE_SOURCE_DIR}/include)
+add_test(NAME test_primitives COMMAND test_primitives)
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Test: Collective operations (CPU plugin)
+# ─────────────────────────────────────────────────────────────────────────────
+add_executable(test_collectives test_collectives.c)
+target_link_libraries(test_collectives PRIVATE kccl kccl_plugin_cpu)
+target_include_directories(test_collectives PRIVATE ${CMAKE_SOURCE_DIR}/include)
+add_test(NAME test_collectives COMMAND test_collectives)
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Test: Plugin loading
+# ─────────────────────────────────────────────────────────────────────────────
+add_executable(test_plugin_load test_plugin_load.c)
+target_link_libraries(test_plugin_load PRIVATE kccl ${CMAKE_DL_LIBS})
+target_include_directories(test_plugin_load PRIVATE ${CMAKE_SOURCE_DIR}/include)
+add_test(NAME test_plugin_load COMMAND test_plugin_load)
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Test: Bandwidth benchmark (single node, CPU)
+# ─────────────────────────────────────────────────────────────────────────────
+add_executable(test_bandwidth test_bandwidth.c)
+target_link_libraries(test_bandwidth PRIVATE kccl kccl_plugin_cpu)
+target_include_directories(test_bandwidth PRIVATE ${CMAKE_SOURCE_DIR}/include)
+add_test(NAME test_bandwidth COMMAND test_bandwidth)
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Benchmark: primitive dispatch overhead (direct call vs. KCCL ops-> dispatch)
+# Produces the CPU-plugin (intra-node) plugin-abstraction-overhead data.
+# ─────────────────────────────────────────────────────────────────────────────
+add_executable(bench_primitive_overhead bench_primitive_overhead.c)
+target_link_libraries(bench_primitive_overhead PRIVATE kccl kccl_plugin_cpu Threads::Threads)
+target_include_directories(bench_primitive_overhead PRIVATE ${CMAKE_SOURCE_DIR}/include)
+# Reduced iteration counts under ctest; run the binary without arguments for
+# a full measurement.
+add_test(NAME bench_primitive_overhead COMMAND bench_primitive_overhead 50000 20000)
+set_tests_properties(bench_primitive_overhead PROPERTIES TIMEOUT 120)
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Test: Multi-rank L4 collective correctness (CPU, 2 pthread ranks)
+# ─────────────────────────────────────────────────────────────────────────────
+add_executable(test_allreduce_multirank test_allreduce_multirank.c)
+target_link_libraries(test_allreduce_multirank PRIVATE kccl kccl_plugin_cpu Threads::Threads m)
+target_include_directories(test_allreduce_multirank PRIVATE ${CMAKE_SOURCE_DIR}/include)
+add_test(NAME test_allreduce_multirank COMMAND test_allreduce_multirank)
+set_tests_properties(test_allreduce_multirank PROPERTIES TIMEOUT 60)
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Benchmark: INTER-NODE primitive dispatch overhead (raw ibverbs vs. ops->*)
+# Produces the IB HDR / inter-node plugin-abstraction-overhead data.
+# Requires the IB RDMA plugin (libibverbs + CUDA) and MPI. Run with 2 ranks
+# across two IB-connected nodes, e.g. via scripts/bench_primitive_overhead_ib.sh.
+# ─────────────────────────────────────────────────────────────────────────────
+if(KCCL_BUILD_GPU_IB_PLUGIN AND CUDAToolkit_FOUND AND MPI_FOUND)
+    add_executable(bench_primitive_overhead_ib bench_primitive_overhead_ib.cu)
+    set_target_properties(bench_primitive_overhead_ib PROPERTIES
+        CUDA_ARCHITECTURES "80-real;86-real"
+    )
+    target_include_directories(bench_primitive_overhead_ib PRIVATE
+        ${CMAKE_SOURCE_DIR}/include
+        ${CMAKE_SOURCE_DIR}/src/plugins/gpu_ib
+        ${IBVERBS_INCLUDE}
+    )
+    target_link_libraries(bench_primitive_overhead_ib PRIVATE
+        kccl
+        kccl_plugin_gpu_ib
+        CUDA::cudart
+        MPI::MPI_C
+        ${IBVERBS_LIB}
+        Threads::Threads
+    )
+    message(STATUS "[KCCL] Building inter-node overhead benchmark: bench_primitive_overhead_ib")
+endif()
+
+# GPU tests (only if CUDA available)
+if(CUDAToolkit_FOUND AND KCCL_BUILD_GPU_PLUGIN)
+    add_executable(test_gpu_primitives test_gpu_primitives.cu)
+    set_target_properties(test_gpu_primitives PROPERTIES
+        CUDA_ARCHITECTURES "80-real;86-real"
+    )
+    target_link_libraries(test_gpu_primitives PRIVATE kccl kccl_plugin_gpu
+        CUDA::cudart)
+    target_include_directories(test_gpu_primitives PRIVATE
+        ${CMAKE_SOURCE_DIR}/include)
+    add_test(NAME test_gpu_primitives COMMAND test_gpu_primitives)
+endif()
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Test: GPU P2P bandwidth (test_gpu_p2p.cu)
+# ─────────────────────────────────────────────────────────────────────────────
+if(CUDAToolkit_FOUND)
+    add_executable(test_gpu_p2p test_gpu_p2p.cu)
+    set_target_properties(test_gpu_p2p PROPERTIES
+        CUDA_ARCHITECTURES "80-real;86-real"
+    )
+    target_include_directories(test_gpu_p2p PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    target_link_libraries(test_gpu_p2p PRIVATE
+        kccl
+        CUDA::cudart
+    )
+    add_test(NAME test_gpu_p2p COMMAND test_gpu_p2p)
+    set_tests_properties(test_gpu_p2p PROPERTIES
+        LABELS "gpu"
+        TIMEOUT 120
+    )
+endif()

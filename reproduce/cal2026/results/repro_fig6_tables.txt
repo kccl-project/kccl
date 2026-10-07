@@ -1,0 +1,59 @@
+  tp4pp2  haccl  median of 3: bench_vllm_tp4pp2_haccl_20261001_131326.csv, bench_vllm_tp4pp2_haccl_20261001_133009.csv, bench_vllm_tp4pp2_haccl_20261001_134650.csv
+  tp4pp2  nccl   median of 3: bench_vllm_tp4pp2_nccl_20261001_131326.csv, bench_vllm_tp4pp2_nccl_20261001_133009.csv, bench_vllm_tp4pp2_nccl_20261001_134650.csv
+  fig6a   instance sweep 20261001_141546: 18 CSV(s), [9] instance(s) per point, median of per-instance best
+
+=== Fig. 6(a) as plotted — prefill throughput (tok/s), median of per-instance best, band = min..max over instances ===
+  BS  chunks    NCCL  band              HACCL  band               ratio
+  1        1    12552  12480..12645     11066  11007..11156    0.882x
+  2        1    16507  16329..16630     14938  14722..14989    0.905x
+  4        1    19311  15261..19401     17184  17096..18449    0.890x
+  8        1    19899  18906..21700     19327  18166..20931    0.971x
+  16       1    18320  18293..21280     18294  17207..22368    0.999x
+  32       2    21066  21025..21088     21273  21217..21440    1.010x
+  48       3    23626  23575..23682     23922  23850..24010    1.013x
+  64       4    25120  25061..25176     25466  25416..25495    1.014x
+  -> prefill throughput 0.882x .. 1.014x (geomean 0.959x)
+  -> nccl  BS=8 -> 16 across the 8192-token boundary: -7.9%
+  -> haccl BS=8 -> 16 across the 8192-token boundary: -5.3%
+  tp4pp2  ncclgr median of 3: bench_vllm_tp4pp2_ncclgraph_20261001_140333.csv, bench_vllm_tp4pp2_ncclgraph_20261001_140733.csv, bench_vllm_tp4pp2_ncclgraph_20261001_141134.csv
+  saved figures/fig6a_vllm_prefill.pdf / .png
+  saved figures/fig6b_vllm_throughput.pdf / .png
+  saved figures/fig6a_vllm_tpot.pdf / .png
+
+=== TP=4, PP=2 ===
+  BS  prefill tok  AR size   prefill tok/s N/H       ratio | decode tok/s N/H        ratio
+  1         512       4M       12535 /    10769   0.859x |    111.9 /    83.2   0.743x
+  2        1024       8M       14661 /    13829   0.943x |    212.7 /   166.7   0.784x
+  4        2048      16M       16610 /    18272   1.100x |    400.0 /   320.4   0.801x
+  8        4096      32M       18722 /    19172   1.024x |    727.6 /   576.2   0.792x
+  16       8192      64M       17823 /    16878   0.947x |   1133.3 /   892.9   0.788x
+  32      16384     128M       20953 /    21108   1.007x |   1792.8 /  1556.8   0.868x
+  48      24576     192M       23469 /    23492   1.001x |   2206.1 /  1914.6   0.868x
+  64      32768     256M       24987 /    25259   1.011x |   2543.6 /  2300.8   0.905x
+  -> prefill throughput 0.859x .. 1.100x (geomean 0.984x)
+  -> decode  throughput 0.743x .. 0.905x
+  -> TPOT 1.185x .. 1.353x (decode +18.5% .. +35.3%)
+  --- NCCL eager vs NCCL CUDA graphs (what the eager requirement costs the baseline) ---
+  BS   TPOT ms  HACCL / NCCLeager / NCCLgraph    eager/graph  H/eager  H/graph
+  1      11.746 /    8.683 /    8.425        1.031x   1.353x   1.394x
+  2      11.511 /    8.926 /    8.825        1.011x   1.290x   1.304x
+  4      11.700 /    9.077 /    9.012        1.007x   1.289x   1.298x
+  8      12.311 /    9.378 /    9.073        1.034x   1.313x   1.357x
+  16     14.238 /   10.665 /   10.777        0.990x   1.335x   1.321x
+  32     14.571 /   11.828 /   11.637        1.016x   1.232x   1.252x
+  48     17.020 /   13.680 /   14.173        0.965x   1.244x   1.201x
+  64     17.820 /   15.033 /   15.195        0.989x   1.185x   1.173x
+  BS   decode tok/s eager/graph      prefill tok/s eager/graph
+  1      111.9 /   115.2  1.030x       12535 /    12649  1.009x
+  2      212.7 /   215.3  1.012x       14661 /    14822  1.011x
+  4      400.0 /   404.2  1.010x       16610 /    16766  1.009x
+  8      727.6 /   723.7  0.995x       18722 /    15649  0.836x
+  16    1133.3 /  1120.9  0.989x       17823 /    17869  1.003x
+  32    1792.8 /  1797.0  1.002x       20953 /    20721  0.989x
+  48    2206.1 /  2162.3  0.980x       23469 /    23680  1.009x
+  64    2543.6 /  2535.3  0.997x       24987 /    25179  1.008x
+  -> graphs give NCCL TPOT -3.5% .. +3.4%, decode tput -2.0% .. +3.0%, prefill tput -16.4% .. +1.1%
+  --- HACCL vs NCCL in vLLM's DEFAULT mode ---
+  -> prefill throughput 0.851x .. 1.225x (geomean 1.002x)
+  -> decode  throughput 0.722x .. 0.908x
+  -> TPOT 1.173x .. 1.394x (decode +17.3% .. +39.4%)
