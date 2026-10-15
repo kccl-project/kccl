@@ -204,7 +204,7 @@ For other GPUs pass `-DCMAKE_CUDA_ARCHITECTURES=<sm>` or edit the
 ## Building
 
 ```bash
-git clone https://github.com/2sookwang/kccl.git kccl
+git clone https://github.com/kccl-project/kccl.git kccl
 cd kccl
 mkdir build && cd build
 
