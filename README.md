@@ -40,6 +40,8 @@ evaluation are all in this repository, including the vLLM all-reduce
 backend used for the end-to-end inference experiment (see
 [vLLM integration](#vllm-integration)).
 
+For contribution instructions, see [CONTRIBUTING.md](CONTRIBUTING.md).
+
 ---
 
 ## Contents
@@ -63,6 +65,7 @@ backend used for the end-to-end inference experiment (see
   - [Environment variables](#environment-variables)
   - [Writing a plugin](#writing-a-plugin)
   - [Documentation](#documentation)
+  - [Contributing](#contributing)
   - [License](#license)
   - [Acknowledgement](#acknowledgement)
   - [Citation](#citation)
@@ -678,6 +681,14 @@ kccl_comm_create(&comm, nranks, rank, ops, &cfg);
 | `docs/usage_manual_ko.md` | Step-by-step C and Python usage manual with expected outputs (Korean) |
 | `docs/examples/` | Minimal ctypes, torchrun and standalone C/CUDA programs |
 | `include/kccl/kccl.h` | API reference in the header comments |
+
+---
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the contribution workflow,
+PR guidance, and review and merge process. Small fixes, plugin improvements,
+and documentation contributions are welcome.
 
 ---
 
