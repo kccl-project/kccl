@@ -189,6 +189,20 @@ if(MPI_FOUND)
 endif()
 
 # ─────────────────────────────────────────────────────────────────────────────
+# dpu_collectives_mpi  (K-DPU plugin collectives across processes and hosts)
+# MPI only launches the ranks and carries the bootstrap allgather.
+# ─────────────────────────────────────────────────────────────────────────────
+if(MPI_FOUND AND TARGET kccl_plugin_dpu)
+    add_executable(dpu_collectives_mpi dpu_collectives_mpi.c)
+    target_include_directories(dpu_collectives_mpi PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    target_link_libraries(dpu_collectives_mpi PRIVATE
+        kccl_plugin_dpu
+        kccl
+        MPI::MPI_C
+    )
+endif()
+
+# ─────────────────────────────────────────────────────────────────────────────
 # allreduce_hier  (KCCL Hierarchical AllReduce: NVLink + IB RDMA)
 # Combined hierarchical AllReduce: intra RS (GPU) → inter AR (IB) → intra AG (GPU)
 # ─────────────────────────────────────────────────────────────────────────────

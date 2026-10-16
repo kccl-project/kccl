@@ -3,19 +3,20 @@
  *
  * kccl_plugin_dpu_ext.h - K-DPU plugin extension API
  *
- * kccl_dpu_init() opens an RDMA (RoCE v2) device for the DPU communicators
- * of this process; the primitives still run the in-process CPU fallback.
+ * Without these calls the plugin runs its in-process CPU fallback.  With
+ * them it moves data between hosts over RDMA (RoCE v2):
  *
  *   1. kccl_dpu_init()            before creating any DPU communicator
  *   2. kccl_comm_create(...)      with the DPU plugin ops
- *   3. ... collectives ...
- *   4. kccl_comm_destroy(...)
- *   5. kccl_dpu_finalize()
+ *   3. kccl_dpu_bootstrap(...)    on every rank
+ *   4. ... collectives ...
+ *   5. kccl_comm_destroy(...)
+ *   6. kccl_dpu_finalize()
  */
 
 #pragma once
 
-#include "kccl/kccl_types.h"
+#include "kccl/kccl.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -35,6 +36,25 @@ extern "C" {
  * already exists.
  */
 kccl_result_t kccl_dpu_init(const char* options);
+
+/**
+ * Connect a DPU communicator.  Call on every rank right after
+ * kccl_comm_create(), instead of kccl_comm_exchange_peer_info() and
+ * kccl_comm_setup_p2p_channels(), which it runs as well.
+ *
+ * @param recvbuf    The window peers write into.  Collectives must use it as
+ *                   their receive buffer (AllGather and AllToAll need
+ *                   nranks * count elements); ReduceScatter needs a separate
+ *                   output buffer.
+ * @param allgather  Bootstrap allgather (e.g. MPI_Allgather wrapper).
+ *
+ * After kccl_dpu_init() the primitives move data over RDMA from then on;
+ * without it, this only performs the KCCL peer exchange for the CPU
+ * fallback.
+ */
+kccl_result_t kccl_dpu_bootstrap(kccl_comm_t comm, void* recvbuf, size_t size,
+                                 kccl_bootstrap_allgather_fn allgather,
+                                 void* allgather_ctx);
 
 /**
  * Drop the reference taken by kccl_dpu_init().  The device closes once the

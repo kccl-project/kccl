@@ -10,16 +10,32 @@
  * Options ("key=value,..."; each falls back to the environment):
  *   dev=<name>[:<port>]   KCCL_DPU_IB_DEV      RDMA device and port
  *   gid=<n>               KCCL_DPU_GID_INDEX   GID table index
+ *
+ * Connection tuning (environment):
+ *   KCCL_DPU_TC, KCCL_DPU_SL          traffic class and service level (0)
+ *   KCCL_DPU_IB_TIMEOUT               local ACK timeout exponent (16)
+ *   KCCL_DPU_IB_RETRY_CNT             transport retries (7)
+ *   KCCL_DPU_RECV_DEPTH               receive WRs posted per peer (512)
+ *   KCCL_DPU_SEND_TIMEOUT_MS          give up on a completion after (20000)
+ *
+ * signal() is an RDMA_WRITE_WITH_IMM carrying the sender's rank on the same
+ * QP as the data, so its arrival at the peer implies the earlier writes have
+ * landed.  Atomics are not used: not every RoCE NIC supports them.  Signals
+ * and fences write one byte into the peer's scratch byte rather than zero
+ * bytes: some NICs can stall a QP that retransmits a zero-length write.
  */
 
 #define _GNU_SOURCE
 #include <arpa/inet.h>
+#include <endian.h>
 #include <errno.h>
 #include <limits.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <unistd.h>
 
 #include <infiniband/verbs.h>
 
@@ -318,4 +334,551 @@ void dpu_rdma_mem_dereg(void* bctx, void* mh) {
         }
     }
     pthread_mutex_unlock(&v->mr_lock);
+}
+
+/* lkey of the registered region that fully contains [ptr, ptr + len). */
+static int dr_lkey(dr_ctx_t* v, const void* ptr, size_t len, uint32_t* lkey) {
+    const char* p = (const char*)ptr;
+    int found = 0;
+    pthread_mutex_lock(&v->mr_lock);
+    for (int i = 0; i < v->nmrs; i++) {
+        const dr_mr_slot_t* s = &v->mrs[i];
+        if (p >= s->base && len <= s->len && (size_t)(p - s->base) <= s->len - len) {
+            *lkey = s->mr->lkey;
+            found = 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&v->mr_lock);
+    return found;
+}
+
+/* =========================================================================
+ * Data path
+ * ========================================================================= */
+
+#define DR_SQ_DEPTH      256
+#define DR_SIGNAL_EVERY  64           /* retire unsignaled WRs this often */
+#define DR_MAX_WR_BYTES  (1u << 30)
+#define DR_REC_VERSION   2u
+
+enum { WR_RECV = 0, WR_PUT, WR_SIGNAL, WR_GET, WR_FENCE };
+#define WR_ID(peer, kind) (((uint64_t)(kind) << 32) | (uint32_t)(peer))
+#define WR_PEER(id)       ((int)(uint32_t)(id))
+#define WR_KIND(id)       ((int)((id) >> 32))
+
+static const char* const wr_kind_name[] = { "recv", "put", "signal", "get", "fence" };
+
+typedef struct {
+    uint64_t addr;
+    uint64_t len;
+    uint32_t rkey;
+} dr_window_t;
+
+typedef struct {
+    dr_ctx_t*    v;
+    int             rank;
+    int             nranks;
+    struct ibv_cq*  scq;
+    struct ibv_cq*  rcq;
+    struct ibv_qp** qp;          /* [nranks], NULL for this rank */
+    int*            unsignaled;  /* [nranks] WRs posted since the last signaled one */
+    uint64_t*       recv_count;  /* [nranks] signals received from each rank */
+    dr_window_t* win;         /* [nranks] windows the peers exposed */
+    char*           sig_buf;     /* scratch byte that signals and fences write */
+    struct ibv_mr*  sig_mr;
+    dr_window_t*    sig_win;     /* [nranks] the peers' sig_buf */
+    int             rq_depth;
+    uint64_t        timeout_ns;
+    kccl_result_t   error;       /* sticky: the QPs are unusable after a failure */
+} dr_comm_t;
+
+static int env_uint(const char* name, int def) {
+    const char* s = getenv(name);
+    int v;
+    if (!s || !*s) return def;
+    if (parse_uint(s, &v)) return v;
+    fprintf(stderr, "[KCCL:dpu] rdma: ignoring bad %s=\"%s\"\n", name, s);
+    return def;
+}
+
+static uint64_t now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static kccl_result_t fail(dr_comm_t* c, kccl_result_t r) {
+    if (c->error == KCCL_SUCCESS) c->error = r;
+    return r;
+}
+
+static void log_wc(dr_comm_t* c, const struct ibv_wc* wc) {
+    const int kind = WR_KIND(wc->wr_id);
+    const char* hint = "";
+    if (wc->status == IBV_WC_RETRY_EXC_ERR)
+        hint = " (peer unreachable or not responding: check the path, PFC, "
+               "KCCL_DPU_GID_INDEX, or raise KCCL_DPU_IB_TIMEOUT)";
+    else if (wc->status == IBV_WC_WR_FLUSH_ERR)
+        hint = " (flushed after an earlier error on this QP)";
+    else if (wc->status == IBV_WC_REM_ACCESS_ERR)
+        hint = " (remote address outside the peer's window)";
+    fprintf(stderr, "[KCCL:dpu] rdma: rank %d %s to/from peer %d failed: %s "
+                    "(vendor_err 0x%x, qp 0x%x)%s\n",
+            c->rank, kind >= 0 && kind <= WR_FENCE ? wr_kind_name[kind] : "?",
+            WR_PEER(wc->wr_id), ibv_wc_status_str(wc->status),
+            wc->vendor_err, wc->qp_num, hint);
+}
+
+static kccl_result_t post_recvs(dr_comm_t* c, int peer, int n) {
+    struct ibv_recv_wr wr = { .wr_id = WR_ID(peer, WR_RECV) };
+    struct ibv_recv_wr* bad;
+    for (int i = 0; i < n; i++) {
+        if (ibv_post_recv(c->qp[peer], &wr, &bad)) {
+            fprintf(stderr, "[KCCL:dpu] rdma: ibv_post_recv to peer %d failed: %s\n",
+                    peer, strerror(errno));
+            return fail(c, KCCL_ERR_TRANSPORT);
+        }
+    }
+    return KCCL_SUCCESS;
+}
+
+/* Count arrived signals and give each consumed receive back to its QP. */
+static kccl_result_t progress_recv(dr_comm_t* c) {
+    struct ibv_wc wc[16];
+    int n;
+    while ((n = ibv_poll_cq(c->rcq, 16, wc)) > 0) {
+        for (int i = 0; i < n; i++) {
+            const int peer = WR_PEER(wc[i].wr_id);
+            if (wc[i].status != IBV_WC_SUCCESS) {
+                log_wc(c, &wc[i]);
+                return fail(c, KCCL_ERR_TRANSPORT);
+            }
+            const int src = (int)ntohl(wc[i].imm_data);
+            if (wc[i].opcode != IBV_WC_RECV_RDMA_WITH_IMM ||
+                !(wc[i].wc_flags & IBV_WC_WITH_IMM) ||
+                peer < 0 || peer >= c->nranks || src != peer ||
+                wc[i].qp_num != c->qp[peer]->qp_num) {
+                fprintf(stderr, "[KCCL:dpu] rdma: rank %d got an unexpected "
+                                "receive (opcode %d, imm %d, qp 0x%x)\n",
+                        c->rank, wc[i].opcode, src, wc[i].qp_num);
+                return fail(c, KCCL_ERR_INTERNAL);
+            }
+            c->recv_count[src]++;
+            kccl_result_t r = post_recvs(c, src, 1);
+            if (r != KCCL_SUCCESS) return r;
+        }
+    }
+    if (n < 0) {
+        fprintf(stderr, "[KCCL:dpu] rdma: polling the receive CQ failed\n");
+        return fail(c, KCCL_ERR_TRANSPORT);
+    }
+    return KCCL_SUCCESS;
+}
+
+/* Wait for the one signaled send in flight.  Receives keep being processed
+ * so that two ranks signalling each other cannot starve each other's
+ * receive queue. */
+static kccl_result_t wait_send(dr_comm_t* c, int peer, int kind) {
+    const uint64_t deadline = now_ns() + c->timeout_ns;
+    for (;;) {
+        struct ibv_wc wc;
+        int n = ibv_poll_cq(c->scq, 1, &wc);
+        if (n < 0) {
+            fprintf(stderr, "[KCCL:dpu] rdma: polling the send CQ failed\n");
+            return fail(c, KCCL_ERR_TRANSPORT);
+        }
+        if (n == 1) {
+            if (wc.status != IBV_WC_SUCCESS) {
+                log_wc(c, &wc);
+                return fail(c, KCCL_ERR_TRANSPORT);
+            }
+            if (WR_PEER(wc.wr_id) != peer || WR_KIND(wc.wr_id) != kind) {
+                fprintf(stderr, "[KCCL:dpu] rdma: rank %d expected a %s completion "
+                                "for peer %d, got %s for peer %d\n", c->rank,
+                        wr_kind_name[kind], peer,
+                        wr_kind_name[WR_KIND(wc.wr_id) <= WR_FENCE ? WR_KIND(wc.wr_id) : 0],
+                        WR_PEER(wc.wr_id));
+                return fail(c, KCCL_ERR_INTERNAL);
+            }
+            c->unsignaled[peer] = 0;
+            return KCCL_SUCCESS;
+        }
+        kccl_result_t r = progress_recv(c);
+        if (r != KCCL_SUCCESS) return r;
+        if (now_ns() > deadline) {
+            fprintf(stderr, "[KCCL:dpu] rdma: rank %d timed out waiting for a %s "
+                            "to peer %d (KCCL_DPU_SEND_TIMEOUT_MS)\n",
+                    c->rank, wr_kind_name[kind], peer);
+            return fail(c, KCCL_ERR_TIMEOUT);
+        }
+    }
+}
+
+static kccl_result_t post_send(dr_comm_t* c, int peer, struct ibv_send_wr* wr) {
+    struct ibv_send_wr* bad;
+    if (ibv_post_send(c->qp[peer], wr, &bad)) {
+        fprintf(stderr, "[KCCL:dpu] rdma: ibv_post_send to peer %d failed: %s\n",
+                peer, strerror(errno));
+        return fail(c, KCCL_ERR_TRANSPORT);
+    }
+    return KCCL_SUCCESS;
+}
+
+static kccl_result_t check_peer(dr_comm_t* c, int peer) {
+    if (c->error != KCCL_SUCCESS) return c->error;
+    if (peer < 0 || peer >= c->nranks || !c->qp[peer]) return KCCL_ERR_INVALID_ARGUMENT;
+    return KCCL_SUCCESS;
+}
+
+static int in_window(const dr_window_t* w, const void* p, size_t size) {
+    const uint64_t a = (uint64_t)(uintptr_t)p;
+    return w->len && a >= w->addr && size <= w->len && a - w->addr <= w->len - size;
+}
+
+kccl_result_t dpu_rdma_put(void* bcomm, int peer, const void* src,
+                               void* dst, size_t size) {
+    dr_comm_t* c = bcomm;
+    kccl_result_t r = check_peer(c, peer);
+    if (r != KCCL_SUCCESS || size == 0) return r;
+    uint32_t lkey;
+    if (!in_window(&c->win[peer], dst, size) ||
+        !dr_lkey(c->v, src, size, &lkey))
+        return KCCL_ERR_INVALID_ARGUMENT;
+
+    for (size_t off = 0; off < size; ) {
+        const uint32_t len = (uint32_t)(size - off < DR_MAX_WR_BYTES
+                                        ? size - off : DR_MAX_WR_BYTES);
+        struct ibv_sge sge = { .addr = (uint64_t)(uintptr_t)src + off,
+                               .length = len, .lkey = lkey };
+        const int signaled = ++c->unsignaled[peer] >= DR_SIGNAL_EVERY;
+        struct ibv_send_wr wr = {
+            .wr_id = WR_ID(peer, WR_PUT), .sg_list = &sge, .num_sge = 1,
+            .opcode = IBV_WR_RDMA_WRITE,
+            .send_flags = signaled ? IBV_SEND_SIGNALED : 0,
+            .wr.rdma = { .remote_addr = (uint64_t)(uintptr_t)dst + off,
+                         .rkey = c->win[peer].rkey },
+        };
+        r = post_send(c, peer, &wr);
+        if (r == KCCL_SUCCESS && signaled) r = wait_send(c, peer, WR_PUT);
+        if (r != KCCL_SUCCESS) return r;
+        off += len;
+    }
+    return KCCL_SUCCESS;
+}
+
+kccl_result_t dpu_rdma_get(void* bcomm, int peer, void* dst,
+                               const void* src, size_t size) {
+    dr_comm_t* c = bcomm;
+    kccl_result_t r = check_peer(c, peer);
+    if (r != KCCL_SUCCESS || size == 0) return r;
+    uint32_t lkey;
+    if (!in_window(&c->win[peer], src, size) ||
+        !dr_lkey(c->v, dst, size, &lkey))
+        return KCCL_ERR_INVALID_ARGUMENT;
+
+    for (size_t off = 0; off < size; ) {
+        const uint32_t len = (uint32_t)(size - off < DR_MAX_WR_BYTES
+                                        ? size - off : DR_MAX_WR_BYTES);
+        struct ibv_sge sge = { .addr = (uint64_t)(uintptr_t)dst + off,
+                               .length = len, .lkey = lkey };
+        struct ibv_send_wr wr = {
+            .wr_id = WR_ID(peer, WR_GET), .sg_list = &sge, .num_sge = 1,
+            .opcode = IBV_WR_RDMA_READ, .send_flags = IBV_SEND_SIGNALED,
+            .wr.rdma = { .remote_addr = (uint64_t)(uintptr_t)src + off,
+                         .rkey = c->win[peer].rkey },
+        };
+        r = post_send(c, peer, &wr);
+        if (r == KCCL_SUCCESS) r = wait_send(c, peer, WR_GET);
+        if (r != KCCL_SUCCESS) return r;
+        off += len;
+    }
+    return KCCL_SUCCESS;
+}
+
+static void sig_byte_wr(const dr_comm_t* c, int peer, struct ibv_send_wr* wr,
+                        struct ibv_sge* sge) {
+    *sge = (struct ibv_sge){ .addr = (uint64_t)(uintptr_t)c->sig_buf, .length = 1,
+                             .lkey = c->sig_mr->lkey };
+    wr->sg_list = sge;
+    wr->num_sge = 1;
+    wr->wr.rdma.remote_addr = c->sig_win[peer].addr;
+    wr->wr.rdma.rkey        = c->sig_win[peer].rkey;
+}
+
+kccl_result_t dpu_rdma_signal(void* bcomm, int peer) {
+    dr_comm_t* c = bcomm;
+    kccl_result_t r = check_peer(c, peer);
+    if (r != KCCL_SUCCESS) return r;
+    struct ibv_sge sge;
+    struct ibv_send_wr wr = {
+        .wr_id = WR_ID(peer, WR_SIGNAL), .opcode = IBV_WR_RDMA_WRITE_WITH_IMM,
+        .send_flags = IBV_SEND_SIGNALED, .imm_data = htonl((uint32_t)c->rank),
+    };
+    sig_byte_wr(c, peer, &wr, &sge);
+    r = post_send(c, peer, &wr);
+    return r == KCCL_SUCCESS ? wait_send(c, peer, WR_SIGNAL) : r;
+}
+
+kccl_result_t dpu_rdma_signal_count(void* bcomm, int peer, uint64_t* count) {
+    dr_comm_t* c = bcomm;
+    if (c->error != KCCL_SUCCESS) return c->error;
+    if (peer < 0 || peer >= c->nranks || !count) return KCCL_ERR_INVALID_ARGUMENT;
+    kccl_result_t r = progress_recv(c);
+    *count = c->recv_count[peer];
+    return r;
+}
+
+kccl_result_t dpu_rdma_quiesce(void* bcomm) {
+    dr_comm_t* c = bcomm;
+    if (c->error != KCCL_SUCCESS) return c->error;
+    for (int p = 0; p < c->nranks; p++) {
+        if (!c->qp[p] || c->unsignaled[p] == 0) continue;
+        struct ibv_sge sge;
+        struct ibv_send_wr wr = {
+            .wr_id = WR_ID(p, WR_FENCE), .opcode = IBV_WR_RDMA_WRITE,
+            .send_flags = IBV_SEND_SIGNALED,
+        };
+        sig_byte_wr(c, p, &wr, &sge);
+        kccl_result_t r = post_send(c, p, &wr);
+        if (r == KCCL_SUCCESS) r = wait_send(c, p, WR_FENCE);
+        if (r != KCCL_SUCCESS) return r;
+    }
+    return KCCL_SUCCESS;
+}
+
+void dpu_rdma_comm_close(void* bcomm) {
+    dr_comm_t* c = bcomm;
+    if (!c) return;
+    for (int p = 0; c->qp && p < c->nranks; p++)
+        if (c->qp[p]) ibv_destroy_qp(c->qp[p]);
+    if (c->scq) ibv_destroy_cq(c->scq);
+    if (c->rcq) ibv_destroy_cq(c->rcq);
+    free(c->qp);
+    free(c->unsignaled);
+    free(c->recv_count);
+    free(c->win);
+    if (c->sig_mr) ibv_dereg_mr(c->sig_mr);
+    free(c->sig_buf);
+    free(c->sig_win);
+    free(c);
+}
+
+/* Bootstrap record: fixed-width fields in network byte order. */
+typedef struct {
+    uint32_t version;
+    uint32_t mtu;
+    uint8_t  gid[16];
+    uint64_t sig_addr;
+    uint32_t sig_rkey;
+    uint32_t pad;
+    uint32_t qp[];               /* qpn[nranks] then psn[nranks] */
+} dr_conn_rec_t;
+
+static kccl_result_t connect_qp(dr_comm_t* c, int peer, enum ibv_mtu mtu,
+                                const uint8_t gid[16], uint32_t dest_qpn,
+                                uint32_t rq_psn, uint32_t sq_psn) {
+    dr_ctx_t* v = c->v;
+    struct ibv_qp_attr a = {
+        .qp_state = IBV_QPS_RTR, .path_mtu = mtu, .dest_qp_num = dest_qpn,
+        .rq_psn = rq_psn, .max_dest_rd_atomic = 1, .min_rnr_timer = 12,
+        .ah_attr = {
+            .is_global = 1, .port_num = (uint8_t)v->port,
+            .sl = (uint8_t)env_uint("KCCL_DPU_SL", 0),
+            .grh = { .sgid_index = (uint8_t)v->gid_index, .hop_limit = 255,
+                     .traffic_class = (uint8_t)env_uint("KCCL_DPU_TC", 0) },
+        },
+    };
+    memcpy(a.ah_attr.grh.dgid.raw, gid, 16);
+    if (ibv_modify_qp(c->qp[peer], &a, IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU |
+                      IBV_QP_DEST_QPN | IBV_QP_RQ_PSN | IBV_QP_MAX_DEST_RD_ATOMIC |
+                      IBV_QP_MIN_RNR_TIMER)) {
+        fprintf(stderr, "[KCCL:dpu] rdma: QP to peer %d -> RTR failed: %s\n",
+                peer, strerror(errno));
+        return KCCL_ERR_TRANSPORT;
+    }
+    memset(&a, 0, sizeof(a));
+    a.qp_state      = IBV_QPS_RTS;
+    a.timeout       = (uint8_t)env_uint("KCCL_DPU_IB_TIMEOUT", 16);
+    a.retry_cnt     = (uint8_t)env_uint("KCCL_DPU_IB_RETRY_CNT", 7);
+    a.rnr_retry     = 7;
+    a.sq_psn        = sq_psn;
+    a.max_rd_atomic = 1;
+    if (ibv_modify_qp(c->qp[peer], &a, IBV_QP_STATE | IBV_QP_TIMEOUT |
+                      IBV_QP_RETRY_CNT | IBV_QP_RNR_RETRY | IBV_QP_SQ_PSN |
+                      IBV_QP_MAX_QP_RD_ATOMIC)) {
+        fprintf(stderr, "[KCCL:dpu] rdma: QP to peer %d -> RTS failed: %s\n",
+                peer, strerror(errno));
+        return KCCL_ERR_TRANSPORT;
+    }
+    return KCCL_SUCCESS;
+}
+
+static kccl_result_t create_qp(dr_comm_t* c, int peer) {
+    dr_ctx_t* v = c->v;
+    struct ibv_qp_init_attr ia = {
+        .send_cq = c->scq, .recv_cq = c->rcq, .qp_type = IBV_QPT_RC,
+        .cap = { .max_send_wr = DR_SQ_DEPTH, .max_recv_wr = (uint32_t)c->rq_depth,
+                 .max_send_sge = 1, .max_recv_sge = 1 },
+    };
+    c->qp[peer] = ibv_create_qp(v->pd, &ia);
+    if (!c->qp[peer]) {
+        fprintf(stderr, "[KCCL:dpu] rdma: ibv_create_qp for peer %d failed: %s\n",
+                peer, strerror(errno));
+        return KCCL_ERR_TRANSPORT;
+    }
+    struct ibv_qp_attr a = {
+        .qp_state = IBV_QPS_INIT, .pkey_index = 0, .port_num = (uint8_t)v->port,
+        .qp_access_flags = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE |
+                           IBV_ACCESS_REMOTE_READ,
+    };
+    if (ibv_modify_qp(c->qp[peer], &a, IBV_QP_STATE | IBV_QP_PKEY_INDEX |
+                      IBV_QP_PORT | IBV_QP_ACCESS_FLAGS)) {
+        fprintf(stderr, "[KCCL:dpu] rdma: QP to peer %d -> INIT failed: %s\n",
+                peer, strerror(errno));
+        return KCCL_ERR_TRANSPORT;
+    }
+    return post_recvs(c, peer, c->rq_depth);
+}
+
+kccl_result_t dpu_rdma_comm_open(void* bctx, int nranks, int rank,
+                                     kccl_bootstrap_allgather_fn allgather,
+                                     void* allgather_ctx, void** bcomm) {
+    dr_ctx_t* v = bctx;
+    if (nranks < 1 || rank < 0 || rank >= nranks || !allgather)
+        return KCCL_ERR_INVALID_ARGUMENT;
+
+    dr_comm_t* c = calloc(1, sizeof(*c));
+    if (!c) return KCCL_ERR_OUT_OF_MEMORY;
+    c->v = v;
+    c->rank = rank;
+    c->nranks = nranks;
+    c->qp         = calloc((size_t)nranks, sizeof(*c->qp));
+    c->unsignaled = calloc((size_t)nranks, sizeof(*c->unsignaled));
+    c->recv_count = calloc((size_t)nranks, sizeof(*c->recv_count));
+    c->win        = calloc((size_t)nranks, sizeof(*c->win));
+    c->sig_win    = calloc((size_t)nranks, sizeof(*c->sig_win));
+    c->sig_buf    = calloc(1, 64);
+    c->timeout_ns = (uint64_t)env_uint("KCCL_DPU_SEND_TIMEOUT_MS", 20000) * 1000000ull;
+
+    const size_t rec_size = sizeof(dr_conn_rec_t) + 2 * sizeof(uint32_t) * (size_t)nranks;
+    dr_conn_rec_t* mine = calloc(1, rec_size);
+    char* all = calloc((size_t)nranks, rec_size);
+    uint32_t* psn = calloc((size_t)nranks, sizeof(uint32_t));
+    kccl_result_t r = KCCL_ERR_OUT_OF_MEMORY;
+    if (!c->qp || !c->unsignaled || !c->recv_count || !c->win || !c->sig_win ||
+        !c->sig_buf || !mine || !all || !psn)
+        goto out;
+
+    struct ibv_device_attr da;
+    r = KCCL_ERR_TRANSPORT;
+    if (ibv_query_device(v->ctx, &da)) goto out;
+    c->sig_mr = ibv_reg_mr(v->pd, c->sig_buf, 64,
+                           IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
+    if (!c->sig_mr) {
+        fprintf(stderr, "[KCCL:dpu] rdma: ibv_reg_mr failed: %s\n", strerror(errno));
+        goto out;
+    }
+    c->rq_depth = env_uint("KCCL_DPU_RECV_DEPTH", 512);
+    if (c->rq_depth < 1) c->rq_depth = 1;
+    if (c->rq_depth > da.max_qp_wr) c->rq_depth = da.max_qp_wr;
+    const int npeers = nranks > 1 ? nranks - 1 : 1;
+    long scq = (long)npeers * DR_SQ_DEPTH, rcq = (long)npeers * c->rq_depth;
+    if (scq > da.max_cqe || rcq > da.max_cqe) {
+        fprintf(stderr, "[KCCL:dpu] rdma: %d peers need CQs of %ld/%ld entries; "
+                        "%s allows %d (lower KCCL_DPU_RECV_DEPTH)\n",
+                npeers, scq, rcq, v->dev_name, da.max_cqe);
+        r = KCCL_ERR_NOT_SUPPORTED;
+        goto out;
+    }
+    c->scq = ibv_create_cq(v->ctx, (int)scq, NULL, NULL, 0);
+    c->rcq = ibv_create_cq(v->ctx, (int)rcq, NULL, NULL, 0);
+    if (!c->scq || !c->rcq) {
+        fprintf(stderr, "[KCCL:dpu] rdma: ibv_create_cq failed: %s\n", strerror(errno));
+        goto out;
+    }
+
+    unsigned seed = (unsigned)(now_ns() ^ ((uint64_t)getpid() << 16) ^ (uint64_t)rank);
+    mine->version = htonl(DR_REC_VERSION);
+    mine->mtu     = htonl((uint32_t)v->active_mtu);
+    memcpy(mine->gid, v->gid.raw, 16);
+    mine->sig_addr = htobe64((uint64_t)(uintptr_t)c->sig_buf);
+    mine->sig_rkey = htonl(c->sig_mr->rkey);
+    for (int p = 0; p < nranks; p++) {
+        if (p == rank) continue;
+        r = create_qp(c, p);
+        if (r != KCCL_SUCCESS) goto out;
+        psn[p] = (uint32_t)rand_r(&seed) & 0xffffff;
+        mine->qp[p]          = htonl(c->qp[p]->qp_num);
+        mine->qp[nranks + p] = htonl(psn[p]);
+    }
+
+    r = allgather(allgather_ctx, mine, all, rec_size, nranks, rank);
+    if (r != KCCL_SUCCESS) goto out;
+    for (int p = 0; p < nranks; p++) {
+        if (p == rank) continue;
+        const dr_conn_rec_t* pr = (const dr_conn_rec_t*)(all + (size_t)p * rec_size);
+        if (ntohl(pr->version) != DR_REC_VERSION) {
+            fprintf(stderr, "[KCCL:dpu] rdma: rank %d speaks bootstrap version %u, "
+                            "this rank %u\n", p, ntohl(pr->version), DR_REC_VERSION);
+            r = KCCL_ERR_INVALID_ARGUMENT;
+            goto out;
+        }
+        c->sig_win[p].addr = be64toh(pr->sig_addr);
+        c->sig_win[p].len  = 1;
+        c->sig_win[p].rkey = ntohl(pr->sig_rkey);
+        const uint32_t peer_mtu = ntohl(pr->mtu);
+        const enum ibv_mtu mtu = peer_mtu < (uint32_t)v->active_mtu
+                               ? (enum ibv_mtu)peer_mtu : v->active_mtu;
+        r = connect_qp(c, p, mtu, pr->gid, ntohl(pr->qp[rank]),
+                       ntohl(pr->qp[nranks + rank]), psn[p]);
+        if (r != KCCL_SUCCESS) goto out;
+    }
+
+    /* No rank may send before every peer's QP has reached RTR. */
+    uint32_t token = 0;
+    r = allgather(allgather_ctx, &token, psn, sizeof(token), nranks, rank);
+
+out:
+    free(mine);
+    free(all);
+    free(psn);
+    if (r != KCCL_SUCCESS) {
+        dpu_rdma_comm_close(c);
+        return r;
+    }
+    *bcomm = c;
+    return KCCL_SUCCESS;
+}
+
+typedef struct {
+    uint64_t addr;
+    uint64_t len;
+    uint32_t rkey;
+    uint32_t pad;
+} dr_window_rec_t;
+
+kccl_result_t dpu_rdma_expose(void* bcomm, void* ptr, size_t size, void* mh,
+                                  kccl_bootstrap_allgather_fn allgather,
+                                  void* allgather_ctx) {
+    dr_comm_t* c = bcomm;
+    const struct ibv_mr* mr = mh;
+    if (!mr || (char*)ptr < (char*)mr->addr || size > mr->length ||
+        (size_t)((char*)ptr - (char*)mr->addr) > mr->length - size)
+        return KCCL_ERR_INVALID_ARGUMENT;
+    dr_window_rec_t mine = { .addr = htobe64((uint64_t)(uintptr_t)ptr),
+                                .len = htobe64(size), .rkey = htonl(mr->rkey) };
+    dr_window_rec_t* all = calloc((size_t)c->nranks, sizeof(*all));
+    if (!all) return KCCL_ERR_OUT_OF_MEMORY;
+    kccl_result_t r = allgather(allgather_ctx, &mine, all, sizeof(mine),
+                                c->nranks, c->rank);
+    if (r == KCCL_SUCCESS) {
+        for (int p = 0; p < c->nranks; p++) {
+            c->win[p].addr = be64toh(all[p].addr);
+            c->win[p].len  = be64toh(all[p].len);
+            c->win[p].rkey = ntohl(all[p].rkey);
+        }
+    }
+    free(all);
+    return r;
 }
