@@ -487,18 +487,25 @@ static kccl_result_t dpu_sem_get_value(kccl_semaphore_t sem, uint64_t* val) {
  * RDMA data path
  * ========================================================================= */
 
+/* Unregistered sources go through the two halves of the staging buffer in
+ * turn, so that copying one piece overlaps the write of the previous one. */
 static kccl_result_t net_put(dpu_comm_ctx_t* x, int peer,
                              const char* src, char* dst, size_t size) {
     if (region_contains(src, size)) return dpu_rdma_put(x->rcomm, peer, src, dst, size);
-    for (size_t off = 0; off < size; off += DPU_STAGING_BYTES) {
-        const size_t n = size - off < DPU_STAGING_BYTES ? size - off : DPU_STAGING_BYTES;
-        memcpy(x->staging, src + off, n);
-        kccl_result_t r = dpu_rdma_put(x->rcomm, peer, x->staging, dst + off, n);
-        /* The staging buffer is reused only once the write has completed. */
-        if (r == KCCL_SUCCESS) r = dpu_rdma_quiesce(x->rcomm);
-        if (r != KCCL_SUCCESS) return r;
+    const size_t half = DPU_STAGING_BYTES / 2;
+    kccl_result_t r = KCCL_SUCCESS;
+    for (size_t off = 0, i = 0; off < size && r == KCCL_SUCCESS; off += half, i++) {
+        const size_t n = size - off < half ? size - off : half;
+        char* buf = x->staging + (i & 1) * half;
+        memcpy(buf, src + off, n);
+        /* Completes the previous piece; the one before it, which used buf,
+         * completed here an iteration ago. */
+        r = dpu_rdma_quiesce(x->rcomm);
+        if (r == KCCL_SUCCESS) r = dpu_rdma_put(x->rcomm, peer, buf, dst + off, n);
     }
-    return KCCL_SUCCESS;
+    /* The next call starts over on the first half. */
+    if (r == KCCL_SUCCESS) r = dpu_rdma_quiesce(x->rcomm);
+    return r;
 }
 
 static kccl_result_t net_get(dpu_comm_ctx_t* x, int peer,
