@@ -406,7 +406,7 @@ static kccl_result_t kccl_allreduce_ring_phases(
         size_t recv_off  = (size_t)recv_chunk * chunk_bytes;
         size_t send_size = _chunk_size(total, chunk_bytes, send_off);
         size_t recv_size = _chunk_size(total, chunk_bytes, recv_off);
-        if (!send_size || !recv_size) continue;
+        /* An empty chunk still signals: the counters count every step. */
 
         /* What we send this step:
          *   in-place      — always the accumulator
@@ -416,7 +416,8 @@ static kccl_result_t kccl_allreduce_ring_phases(
                         : (step == 0 ? (void*)(uintptr_t)sendbuf : recvbuf);
 
         RP_T(t_put);
-        RING_PUT(send_to, send_base, peer_next_recv, send_off, send_size, dtype);
+        if (send_size)
+            RING_PUT(send_to, send_base, peer_next_recv, send_off, send_size, dtype);
         RP_ADD(put, t_put);
 
         /* Signal send_to, wait for recv_from to signal us */
@@ -433,7 +434,7 @@ static kccl_result_t kccl_allreduce_ring_phases(
                                       : (const void*)((const char*)sendbuf + recv_off);
 
         RP_T(t_red);
-        if (use_device_mem) {
+        if (recv_size && use_device_mem) {
             /* Use plugin reduce primitive (dispatches to CUDA kernel for GPU) */
             kccl_buffer_t dst_b = { .ptr = red_dst,
                                     .size = recv_size, .dtype = dtype,
@@ -444,7 +445,7 @@ static kccl_result_t kccl_allreduce_ring_phases(
             ret = comm->ops->reduce(NULL, rank, &dst_b, &src_b,
                                     recv_size / elem_size, dtype, op, stream);
             if (ret != KCCL_SUCCESS) goto cleanup;
-        } else {
+        } else if (recv_size) {
             cpu_local_reduce(red_dst, red_src, recv_size / elem_size, dtype, op);
         }
         RP_ADD(reduce, t_red);
@@ -483,11 +484,11 @@ static kccl_result_t kccl_allreduce_ring_phases(
 
         size_t send_off  = (size_t)send_chunk * chunk_bytes;
         size_t send_size = _chunk_size(total, chunk_bytes, send_off);
-        if (!send_size) continue;
 
         /* PUT our reduced chunk to peer_next's recvbuf slot */
         RP_T(t_put2);
-        RING_PUT(send_to, recvbuf, peer_next_recv, send_off, send_size, dtype);
+        if (send_size)
+            RING_PUT(send_to, recvbuf, peer_next_recv, send_off, send_size, dtype);
         RP_ADD(put, t_put2);
 
         RP_T(t_sync2);
