@@ -558,7 +558,6 @@ static kccl_result_t cpu_reduce(kccl_channel_t channel,
         case KCCL_DTYPE_INT8:    _CPU_REDUCE(int8_t);   break;
         case KCCL_DTYPE_INT32:   _CPU_REDUCE(int32_t);  break;
         case KCCL_DTYPE_INT64:   _CPU_REDUCE(int64_t);  break;
-        case KCCL_DTYPE_FLOAT16: /* fallthrough – use float */
         case KCCL_DTYPE_FLOAT32: _CPU_REDUCE(float);    break;
         case KCCL_DTYPE_FLOAT64: _CPU_REDUCE(double);   break;
         default: return KCCL_ERR_NOT_SUPPORTED;
