@@ -340,12 +340,16 @@ static kccl_result_t kccl_allreduce_ring_phases(
      *     step s : send recvbuf[cs];  recvbuf[cs+1] += sendbuf[cs+1]
      *
      * which leaves the owned chunk already reduced in recvbuf, so the tail copy
-     * goes too.  In-place (sendbuf == recvbuf) still needs the accumulator,
-     * because incoming data would otherwise overwrite the operand.
+     * goes too.  In-place (sendbuf == recvbuf) on the host saves only the
+     * operands peers will overwrite — every chunk but the one indexed by our
+     * rank, which reduce-scatter never receives — and otherwise runs the same
+     * schedule with `work` as the operand.  The device path keeps a full
+     * accumulator: its tail copy is also what waits for the last reduce.
      *
      * The accumulator exists for the reduce-scatter half only; an AllGather-only
      * call reduces nothing and never needs it (and is called with sendbuf NULL). */
     const int inplace = do_rs && (sendbuf == recvbuf);
+    const int accum_in_work = inplace && use_device_mem;
 
     if (inplace) {
         if (comm->scratch_ptr && total <= comm->scratch_size) {
@@ -372,7 +376,13 @@ static kccl_result_t kccl_allreduce_ring_phases(
                 return ret;
             }
         } else {
-            memcpy(work, sendbuf, total);
+            size_t own_off = (size_t)rank * chunk_bytes;
+            if (own_off > total) own_off = total;
+            const size_t own_size = _chunk_size(total, chunk_bytes, own_off);
+            memcpy(work, sendbuf, own_off);
+            memcpy((char*)work + own_off + own_size,
+                   (const char*)sendbuf + own_off + own_size,
+                   total - own_off - own_size);
         }
         RP_ADD(init, t_init);
     } else if (do_rs && use_device_mem && !comm->ops->mem_copy) {
@@ -420,10 +430,10 @@ static kccl_result_t kccl_allreduce_ring_phases(
         /* An empty chunk still signals: the counters count every step. */
 
         /* What we send this step:
-         *   in-place      — always the accumulator
-         *   out-of-place  — sendbuf on step 0, then the chunk we accumulated
-         *                   into recvbuf on the step before. */
-        void* send_base = inplace ? work
+         *   device in-place — always the accumulator
+         *   otherwise       — sendbuf on step 0, then the chunk we accumulated
+         *                     into recvbuf on the step before. */
+        void* send_base = accum_in_work ? work
                         : (step == 0 ? (void*)(uintptr_t)sendbuf : recvbuf);
 
         RP_T(t_put);
@@ -437,12 +447,14 @@ static kccl_result_t kccl_allreduce_ring_phases(
         RP_ADD(sync, t_sync);
 
         /* peer_prev PUT its chunk into our recvbuf[recv_chunk].  Accumulate:
-         *   in-place      — work[recv_chunk]    += recvbuf[recv_chunk]
-         *   out-of-place  — recvbuf[recv_chunk] += sendbuf[recv_chunk] */
-        void*       red_dst = inplace ? (void*)((char*)work + recv_off)
-                                      : (void*)((char*)recvbuf + recv_off);
-        const void* red_src = inplace ? (const void*)((char*)recvbuf + recv_off)
-                                      : (const void*)((const char*)sendbuf + recv_off);
+         *   device in-place — work[recv_chunk]    += recvbuf[recv_chunk]
+         *   host in-place   — recvbuf[recv_chunk] += work[recv_chunk]
+         *   out-of-place    — recvbuf[recv_chunk] += sendbuf[recv_chunk] */
+        const char* operand = inplace ? (const char*)work : (const char*)sendbuf;
+        void*       red_dst = accum_in_work ? (void*)((char*)work + recv_off)
+                                            : (void*)((char*)recvbuf + recv_off);
+        const void* red_src = accum_in_work ? (const void*)((char*)recvbuf + recv_off)
+                                            : (const void*)(operand + recv_off);
 
         RP_T(t_red);
         if (recv_size && use_device_mem) {
@@ -466,9 +478,8 @@ static kccl_result_t kccl_allreduce_ring_phases(
      * my_chunk = recv_chunk of last step = (rank + 1) % nranks */
     if (my_chunk_out) *my_chunk_out = (rank + 1) % nranks;
 
-    /* Out-of-place already accumulated straight into recvbuf, so there is
-     * nothing to copy back. */
-    if (inplace) {
+    /* Only the device accumulator has a result to copy back. */
+    if (accum_in_work) {
         int my_chunk = (rank + 1) % nranks;
         size_t my_off  = (size_t)my_chunk * chunk_bytes;
         size_t my_size = _chunk_size(total, chunk_bytes, my_off);
