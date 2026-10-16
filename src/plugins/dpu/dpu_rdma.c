@@ -33,6 +33,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -267,6 +268,51 @@ static kccl_result_t select_port_and_gid(dr_ctx_t* v, int gid_index) {
     return KCCL_SUCCESS;
 }
 
+/* Parse a sysfs cpulist ("0-3,8,10-11") into set. */
+static int read_cpulist(const char* path, cpu_set_t* set) {
+    FILE* f = fopen(path, "r");
+    if (!f) return 0;
+    char buf[4096];
+    const int ok = fgets(buf, sizeof(buf), f) != NULL;
+    fclose(f);
+    if (!ok) return 0;
+    CPU_ZERO(set);
+    for (char* p = buf; *p && *p != '\n'; ) {
+        char* end;
+        long lo = strtol(p, &end, 10), hi = lo;
+        if (end == p) return 0;
+        if (*end == '-') hi = strtol(end + 1, &end, 10);
+        for (long c = lo; c <= hi && c < CPU_SETSIZE; c++) CPU_SET((int)c, set);
+        p = *end == ',' ? end + 1 : end;
+    }
+    return 1;
+}
+
+/* Warn when this thread may not run on the device's NUMA node: every
+ * transfer would then cross the inter-socket link. */
+static void check_numa(const dr_ctx_t* v) {
+    char path[256];
+    snprintf(path, sizeof(path), "/sys/class/infiniband/%s/device/numa_node",
+             v->dev_name);
+    FILE* f = fopen(path, "r");
+    int node = -1;
+    if (f) {
+        if (fscanf(f, "%d", &node) != 1) node = -1;
+        fclose(f);
+    }
+    cpu_set_t near, allowed;
+    snprintf(path, sizeof(path), "/sys/devices/system/node/node%d/cpulist", node);
+    if (node < 0 || !read_cpulist(path, &near) ||
+        sched_getaffinity(0, sizeof(allowed), &allowed))
+        return;
+    CPU_AND(&near, &near, &allowed);
+    if (CPU_COUNT(&near) == 0)
+        fprintf(stderr, "[KCCL:dpu] rdma: %s is on NUMA node %d, but this process "
+                        "may not run there; bind it to that node (e.g. numactl "
+                        "--cpunodebind=%d --membind=%d)\n",
+                v->dev_name, node, node, node);
+}
+
 kccl_result_t dpu_rdma_open(const char* options, void** bctx) {
     char name[IBV_SYSFS_NAME_MAX] = "";
     int  port = -1, gid_index = -1;
@@ -308,6 +354,7 @@ kccl_result_t dpu_rdma_open(const char* options, void** bctx) {
     inet_ntop(AF_INET6, v->gid.raw, gid_str, sizeof(gid_str));
     fprintf(stderr, "[KCCL:dpu] rdma: %s port %d gid[%d]=%s mtu=%d\n",
             v->dev_name, v->port, v->gid_index, gid_str, 128 << v->active_mtu);
+    check_numa(v);
     *bctx = v;
     return KCCL_SUCCESS;
 }

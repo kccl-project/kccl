@@ -49,6 +49,11 @@ collective and prints bandwidth):
 mpirun -np 2 -H hostA,hostB -x KCCL_DPU_IB_DEV=<dev> ./examples/dpu_collectives_mpi
 ```
 
+Run each rank on the NUMA node of its device (`cat
+/sys/class/infiniband/<dev>/device/numa_node`), e.g. `mpirun --bind-to none
+... numactl --cpunodebind=<node> --membind=<node> ./app`. The plugin warns
+when a rank cannot run there; crossing sockets costs bandwidth.
+
 ## RDMA transport
 
 | `kccl_dpu_init` option | Environment | Default |
