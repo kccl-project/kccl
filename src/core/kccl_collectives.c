@@ -51,6 +51,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <stdatomic.h>
 #include <math.h>
 #include <unistd.h>
 
@@ -254,6 +255,31 @@ static inline int ring_prof_on(void) {
 #define RP_ADD(slot, t0) do { if (ring_prof_on()) \
                                   tl_ring_prof.slot += ring_now_us() - (t0); } while (0)
 
+/* Host reduce-scatter steps move a chunk in pieces of this many bytes, so
+ * that reducing one piece overlaps the transfer of the next on a plugin
+ * whose put() returns before the data lands.  KCCL_RING_PIECE_BYTES
+ * overrides it; 0 sends each chunk whole. */
+#define KCCL_RING_PIECE_DEFAULT (1u << 20)
+
+static size_t ring_piece_bytes(void) {
+    static _Atomic long long cached = -1;
+    long long v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (v < 0) {
+        const char* e = getenv("KCCL_RING_PIECE_BYTES");
+        long long x = (e && *e) ? atoll(e) : -1;
+        v = x >= 0 ? x : (long long)KCCL_RING_PIECE_DEFAULT;
+        atomic_store_explicit(&cached, v, memory_order_relaxed);
+    }
+    return (size_t)v;
+}
+
+/* Length of piece j of a size-byte chunk cut into pieces of piece bytes. */
+static inline size_t piece_len(size_t size, size_t piece, int j) {
+    const size_t off = (size_t)j * piece;
+    if (off >= size) return 0;
+    return size - off < piece ? size - off : piece;
+}
+
 /* Which halves of the ring to run.
  *
  * A ring AllReduce is a ReduceScatter followed by an AllGather over the same
@@ -419,6 +445,13 @@ static kccl_result_t kccl_allreduce_ring_phases(
      * wait for peer_prev to PUT peer_prev.work[recv_chunk] → our recvbuf[recv_chunk]
      * reduce: work[recv_chunk] += recvbuf[recv_chunk]
      * ──────────────────────────────────────────────────────────────────── */
+    /* Every rank derives the same piece count, because each piece is
+     * signalled, empty or not. */
+    size_t piece = ring_piece_bytes() / elem_size * elem_size;
+    if (piece == 0 || piece > chunk_bytes) piece = chunk_bytes;
+    const int npieces = use_device_mem || piece == 0
+                      ? 1 : (int)((chunk_bytes + piece - 1) / piece);
+
     for (int step = 0; do_rs && step < nranks - 1; step++) {
         int send_chunk = ((rank - step) % nranks + nranks) % nranks;
         int recv_chunk = ((rank - step - 1) % nranks + nranks) % nranks;
@@ -435,6 +468,41 @@ static kccl_result_t kccl_allreduce_ring_phases(
          *                     into recvbuf on the step before. */
         void* send_base = accum_in_work ? work
                         : (step == 0 ? (void*)(uintptr_t)sendbuf : recvbuf);
+        const char* operand = inplace ? (const char*)work : (const char*)sendbuf;
+
+        if (!use_device_mem) {
+            /* recvbuf[recv_chunk] += operand[recv_chunk], piece by piece:
+             * put piece j, reduce piece j - 1 while it is on the wire, then
+             * signal piece j and wait for the peer's. */
+            size_t prev_off = 0, prev_len = 0;
+            for (int j = 0; j < npieces; j++) {
+                const size_t poff = (size_t)j * piece;
+                const size_t plen = piece_len(send_size, piece, j);
+                RP_T(t_put);
+                if (plen)
+                    RING_PUT(send_to, send_base, peer_next_recv, send_off + poff,
+                             plen, dtype);
+                RP_ADD(put, t_put);
+                RP_T(t_red);
+                if (prev_len)
+                    cpu_local_reduce((char*)recvbuf + recv_off + prev_off,
+                                     operand + recv_off + prev_off,
+                                     prev_len / elem_size, dtype, op);
+                RP_ADD(reduce, t_red);
+                RP_T(t_sync);
+                RING_SYNC(send_to, recv_from);
+                RP_ADD(sync, t_sync);
+                prev_off = poff;
+                prev_len = piece_len(recv_size, piece, j);
+            }
+            RP_T(t_red);
+            if (prev_len)
+                cpu_local_reduce((char*)recvbuf + recv_off + prev_off,
+                                 operand + recv_off + prev_off,
+                                 prev_len / elem_size, dtype, op);
+            RP_ADD(reduce, t_red);
+            continue;
+        }
 
         RP_T(t_put);
         if (send_size)
@@ -450,7 +518,6 @@ static kccl_result_t kccl_allreduce_ring_phases(
          *   device in-place — work[recv_chunk]    += recvbuf[recv_chunk]
          *   host in-place   — recvbuf[recv_chunk] += work[recv_chunk]
          *   out-of-place    — recvbuf[recv_chunk] += sendbuf[recv_chunk] */
-        const char* operand = inplace ? (const char*)work : (const char*)sendbuf;
         void*       red_dst = accum_in_work ? (void*)((char*)work + recv_off)
                                             : (void*)((char*)recvbuf + recv_off);
         const void* red_src = accum_in_work ? (const void*)((char*)recvbuf + recv_off)
