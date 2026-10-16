@@ -17,6 +17,7 @@
 
 #include "kccl/kccl.h"
 #include "kccl_comm_internal.h"
+#include "kccl_host_pool.h"
 
 /* =========================================================================
  * Internal struct bodies for opaque public types
@@ -348,6 +349,7 @@ kccl_result_t kccl_comm_destroy(kccl_comm_t comm_h) {
 
     if (comm->scratch_mem)
         ops->mem_free(comm->scratch_mem);
+    kccl_host_pool_destroy(comm->host_pool);
 
     ops->finalize();
     pthread_mutex_destroy(&comm->lock);

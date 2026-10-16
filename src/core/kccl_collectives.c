@@ -57,6 +57,7 @@
 
 #include "kccl/kccl.h"
 #include "kccl_comm_internal.h"
+#include "kccl_host_pool.h"
 
 /* ─────────────────────────────────────────────────────────────────────────
  * Constants
@@ -127,6 +128,62 @@ static kccl_result_t check_host_reduce_dtype(const kccl_comm_impl_t* comm,
         default:
             return KCCL_ERR_NOT_SUPPORTED;
     }
+}
+
+/* Host reduces and copies smaller than this stay on the calling thread. */
+#define KCCL_HOST_PAR_MIN (256u << 10)
+
+static kccl_host_pool_t* host_pool(kccl_comm_impl_t* comm) {
+    if (!comm->host_pool_tried) {
+        comm->host_pool_tried = 1;
+        comm->host_pool = kccl_host_pool_create(
+            kccl_host_pool_threads(comm->cfg.num_threads));
+    }
+    return comm->host_pool;
+}
+
+typedef struct {
+    char*            dst;
+    const char*      src;
+    size_t           elem_size;
+    kccl_dtype_t     dtype;
+    kccl_reduce_op_t op;
+} host_job_t;
+
+static void host_reduce_part(void* arg, size_t lo, size_t hi) {
+    const host_job_t* j = arg;
+    cpu_local_reduce(j->dst + lo * j->elem_size, j->src + lo * j->elem_size,
+                     hi - lo, j->dtype, j->op);
+}
+
+static void host_copy_part(void* arg, size_t lo, size_t hi) {
+    const host_job_t* j = arg;
+    memcpy(j->dst + lo, j->src + lo, hi - lo);
+}
+
+/* cpu_local_reduce() spread over the communicator's host threads. */
+static void host_reduce(kccl_comm_impl_t* comm, void* dst, const void* src,
+                        size_t count, kccl_dtype_t dtype, kccl_reduce_op_t op)
+{
+    const size_t elem_size = kccl_dtype_size(dtype);
+    if (count * elem_size < KCCL_HOST_PAR_MIN) {
+        cpu_local_reduce(dst, src, count, dtype, op);
+        return;
+    }
+    host_job_t j = { dst, src, elem_size, dtype, op };
+    kccl_host_pool_run(host_pool(comm), host_reduce_part, &j, count,
+                       elem_size < 64 ? 64 / elem_size : 1);
+}
+
+static void host_copy(kccl_comm_impl_t* comm, void* dst, const void* src,
+                      size_t bytes)
+{
+    if (bytes < KCCL_HOST_PAR_MIN) {
+        memcpy(dst, src, bytes);
+        return;
+    }
+    host_job_t j = { dst, src, 1, KCCL_DTYPE_INT8, KCCL_REDUCE_SUM };
+    kccl_host_pool_run(host_pool(comm), host_copy_part, &j, bytes, 64);
 }
 
 /* Dissemination barrier: round k signals rank + 2^k and waits for rank - 2^k.
@@ -405,10 +462,10 @@ static kccl_result_t kccl_allreduce_ring_phases(
             size_t own_off = (size_t)rank * chunk_bytes;
             if (own_off > total) own_off = total;
             const size_t own_size = _chunk_size(total, chunk_bytes, own_off);
-            memcpy(work, sendbuf, own_off);
-            memcpy((char*)work + own_off + own_size,
-                   (const char*)sendbuf + own_off + own_size,
-                   total - own_off - own_size);
+            host_copy(comm, work, sendbuf, own_off);
+            host_copy(comm, (char*)work + own_off + own_size,
+                      (const char*)sendbuf + own_off + own_size,
+                      total - own_off - own_size);
         }
         RP_ADD(init, t_init);
     } else if (do_rs && use_device_mem && !comm->ops->mem_copy) {
@@ -485,9 +542,9 @@ static kccl_result_t kccl_allreduce_ring_phases(
                 RP_ADD(put, t_put);
                 RP_T(t_red);
                 if (prev_len)
-                    cpu_local_reduce((char*)recvbuf + recv_off + prev_off,
-                                     operand + recv_off + prev_off,
-                                     prev_len / elem_size, dtype, op);
+                    host_reduce(comm, (char*)recvbuf + recv_off + prev_off,
+                                operand + recv_off + prev_off,
+                                prev_len / elem_size, dtype, op);
                 RP_ADD(reduce, t_red);
                 RP_T(t_sync);
                 RING_SYNC(send_to, recv_from);
@@ -497,9 +554,9 @@ static kccl_result_t kccl_allreduce_ring_phases(
             }
             RP_T(t_red);
             if (prev_len)
-                cpu_local_reduce((char*)recvbuf + recv_off + prev_off,
-                                 operand + recv_off + prev_off,
-                                 prev_len / elem_size, dtype, op);
+                host_reduce(comm, (char*)recvbuf + recv_off + prev_off,
+                            operand + recv_off + prev_off,
+                            prev_len / elem_size, dtype, op);
             RP_ADD(reduce, t_red);
             continue;
         }

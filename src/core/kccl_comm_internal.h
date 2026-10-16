@@ -77,5 +77,9 @@ typedef struct kccl_comm_s {
     void*              scratch_ptr;
     size_t             scratch_size;
 
+    /* Host reduce/copy threads, started on first large host reduce. */
+    struct kccl_host_pool* host_pool;
+    int                host_pool_tried;
+
     pthread_mutex_t    lock;
 } kccl_comm_impl_t;
