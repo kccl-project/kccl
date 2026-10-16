@@ -223,20 +223,13 @@ if(KCCL_BUILD_NPU_PLUGIN)
 endif()
 
 # ─────────────────────────────────────────────────────────────────────────────
-# K-DPU plugin template  (libkccl_plugin_dpu)
-# Builds as a CPU-fallback template unless a vendor SDK is found under
-# $DPU_SDK_ROOT (include/dpu_sdk.h + lib/libdpu_sdk.*).
+# K-DPU plugin  (libkccl_plugin_dpu)
+# CPU fallback, plus an RDMA (RoCE v2) transport when libibverbs is found.
 # ─────────────────────────────────────────────────────────────────────────────
-option(KCCL_BUILD_DPU_PLUGIN "Build the K-DPU plugin template (CPU fallback without a vendor SDK)" OFF)
+option(KCCL_BUILD_DPU_PLUGIN "Build the K-DPU plugin" OFF)
+option(KCCL_DPU_WITH_RDMA "Build the K-DPU plugin's RDMA transport when libibverbs is found" ON)
 
 if(KCCL_BUILD_DPU_PLUGIN)
-    find_path(DPU_SDK_INCLUDE dpu_sdk.h
-        PATHS $ENV{DPU_SDK_ROOT}/include
-        NO_DEFAULT_PATH)
-    find_library(DPU_SDK_LIB dpu_sdk
-        PATHS $ENV{DPU_SDK_ROOT}/lib $ENV{DPU_SDK_ROOT}/lib64
-        NO_DEFAULT_PATH)
-
     add_library(kccl_plugin_dpu SHARED
         src/plugins/dpu/kccl_plugin_dpu.c
     )
@@ -245,14 +238,33 @@ if(KCCL_BUILD_DPU_PLUGIN)
     # signal() can credit the sender's slot in the peer's per-source semaphore.
     target_link_libraries(kccl_plugin_dpu PRIVATE Threads::Threads kccl)
 
-    if(DPU_SDK_INCLUDE AND DPU_SDK_LIB)
-        target_compile_definitions(kccl_plugin_dpu PRIVATE KCCL_HAVE_DPU_SDK)
-        target_include_directories(kccl_plugin_dpu PRIVATE ${DPU_SDK_INCLUDE})
-        target_link_libraries(kccl_plugin_dpu PRIVATE ${DPU_SDK_LIB})
-        message(STATUS "[KCCL] DPU SDK found: ${DPU_SDK_LIB}")
-    else()
-        message(STATUS "[KCCL] DPU SDK not found, building CPU-fallback template")
+    find_library(DPU_IBVERBS_LIB ibverbs)
+    find_path(DPU_IBVERBS_INCLUDE infiniband/verbs.h)
+    if(KCCL_DPU_WITH_RDMA AND DPU_IBVERBS_LIB AND DPU_IBVERBS_INCLUDE)
+        # ibv_query_gid_ex() needs rdma-core v32 or newer
+        include(CheckCSourceCompiles)
+        set(CMAKE_REQUIRED_INCLUDES ${DPU_IBVERBS_INCLUDE})
+        set(CMAKE_REQUIRED_LIBRARIES ${DPU_IBVERBS_LIB})
+        check_c_source_compiles("
+            #include <infiniband/verbs.h>
+            int main(void) {
+                struct ibv_gid_entry e;
+                return ibv_query_gid_ex(0, 1, 0, &e, 0) + (int)IBV_GID_TYPE_ROCE_V2;
+            }" KCCL_DPU_IBVERBS_API_OK)
+        unset(CMAKE_REQUIRED_INCLUDES)
+        unset(CMAKE_REQUIRED_LIBRARIES)
     endif()
+    if(KCCL_DPU_WITH_RDMA AND KCCL_DPU_IBVERBS_API_OK)
+        target_sources(kccl_plugin_dpu PRIVATE src/plugins/dpu/dpu_rdma.c)
+        target_compile_definitions(kccl_plugin_dpu PRIVATE KCCL_DPU_HAVE_RDMA)
+        target_include_directories(kccl_plugin_dpu PRIVATE ${DPU_IBVERBS_INCLUDE})
+        target_link_libraries(kccl_plugin_dpu PRIVATE ${DPU_IBVERBS_LIB})
+        message(STATUS "[KCCL] DPU RDMA transport: ${DPU_IBVERBS_LIB}")
+    elseif(KCCL_DPU_WITH_RDMA)
+        message(STATUS "[KCCL] DPU RDMA transport disabled: libibverbs-dev (rdma-core v32+) not found")
+    endif()
+    target_include_directories(kccl_plugin_dpu PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/src/plugins/dpu>)
 
     set_target_properties(kccl_plugin_dpu PROPERTIES
         OUTPUT_NAME kccl_plugin_dpu
@@ -260,6 +272,9 @@ if(KCCL_BUILD_DPU_PLUGIN)
     )
     install(TARGETS kccl_plugin_dpu
         LIBRARY DESTINATION lib/kccl
+    )
+    install(FILES src/plugins/dpu/kccl_plugin_dpu_ext.h
+        DESTINATION include/kccl
     )
 endif()
 

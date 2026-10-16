@@ -2,21 +2,13 @@
  * KCCL - Korean Collective Communication Library
  * Copyright (c) 2025-2026 ETRI
  *
- * kccl_plugin_dpu.c - K-DPU Plugin Template (L1)
+ * kccl_plugin_dpu.c - K-DPU Plugin (L1)
  *
- * Plugin template for a K-DPU class device: a data-processing unit with its
- * own device memory, an intra-node P2P DMA engine, an inter-node RDMA path
- * and an optional in-memory reduce unit.
- *
- * It registers all eight KCCL primitives.  Without a vendor SDK it compiles
- * in CPU-fallback mode (host memory, memcpy, C11 atomics), so the L3
- * algorithms and the test suite run unchanged against this plugin.  A vendor
- * replaces the placeholder dpu_sdk_* calls below with its own SDK and defines
- * KCCL_HAVE_DPU_SDK to enable the device paths.
- *
- * Build:
- *   cmake -DKCCL_BUILD_DPU_PLUGIN=ON                            (CPU-fallback)
- *   DPU_SDK_ROOT=/path/to/sdk cmake -DKCCL_BUILD_DPU_PLUGIN=ON  (with SDK)
+ * Registers all eight KCCL primitives and keeps the KCCL contract.  The
+ * primitives run a CPU fallback (host memory, memcpy, C11 atomics), so the
+ * L3 algorithms and the test suite run unchanged against this plugin;
+ * kccl_dpu_init() opens an RDMA device (dpu_rdma.c) and registers plugin
+ * memory with it.
  */
 
 #define _GNU_SOURCE
@@ -31,82 +23,8 @@
 
 #include "kccl/kccl_primitives.h"
 #include "kccl/kccl_types.h"
-
-/* =========================================================================
- * Vendor SDK placeholders
- *
- * The names below are generic placeholders, not a real API.  A vendor maps
- * each one onto its SDK (typically via a thin wrapper header named
- * <dpu_sdk.h>) and defines KCCL_HAVE_DPU_SDK.  Assumed semantics:
- *
- *   Types
- *     dpu_sdk_device_t        opaque device handle
- *     dpu_sdk_channel_t       intra-node P2P channel handle
- *     dpu_sdk_rdma_ctx_t      per-peer RDMA context (QP + connection state)
- *     dpu_sdk_mr_t            registered memory region handle
- *     dpu_sdk_queue_t         command queue / stream handle
- *     dpu_sdk_atomic_t        hardware atomic counter handle
- *     dpu_sdk_dtype_t, dpu_sdk_reduce_op_t
- *                             SDK element type / reduction op enums, assumed
- *                             castable from kccl_dtype_t / kccl_reduce_op_t
- *   Status codes
- *     DPU_SDK_SUCCESS         integer success code; anything else = transport error
- *
- *   Device lifecycle
- *     dpu_sdk_device_open(id, &dev)                 open device `id`
- *     dpu_sdk_device_close(dev)                     close device
- *   Memory
- *     dpu_sdk_alloc_device_memory(&ptr, size)       allocate device memory
- *     dpu_sdk_free_device_memory(ptr)
- *     dpu_sdk_register_mr(ptr, size, &mr)           register a region for RDMA
- *     dpu_sdk_deregister_mr(mr)
- *     dpu_sdk_get_rkey(mr)                          remote key of a region
- *     dpu_sdk_get_remote_addr(mr)                   address peers use for RDMA
- *   Channels
- *     dpu_sdk_p2p_channel_open(peer, &ch)           open intra-node P2P channel
- *     dpu_sdk_p2p_channel_close(ch)
- *     dpu_sdk_rdma_channel_open(peer, &ctx)         open + connect RDMA to peer
- *     dpu_sdk_rdma_channel_close(ctx)
- *   Data movement (one-sided)
- *     dpu_sdk_p2p_dma_transfer(ch, src_ptr, dst_addr, size, queue)
- *                                                   DMA into the peer's memory;
- *                                                   NULL queue = default
- *     dpu_sdk_rdma_write(ctx, src_ptr, rkey, raddr, size)   RDMA write to peer
- *     dpu_sdk_rdma_read(ctx, dst_ptr, rkey, raddr, size)    RDMA read from peer
- *   Synchronisation
- *     dpu_sdk_alloc_atomic_counter(&ctr)            hardware counter for RDMA atomics
- *     dpu_sdk_free_atomic_counter(ctr)
- *     dpu_sdk_get_atomic_addr(ctr)                  RDMA-visible address of ctr
- *     dpu_sdk_get_atomic_rkey(ctr)                  remote key of ctr
- *     dpu_sdk_rdma_atomic_fetch_add(ctx, rkey, raddr, inc)   remote atomic add
- *     dpu_sdk_poll_semaphore(ctr, expected, timeout_us)
- *                                                   block until ctr >= expected
- *     dpu_sdk_queue_sync(queue)                     drain a command queue
- *   Reduction
- *     dpu_sdk_is_inmem_address(ptr)                 1 if ptr is served by the
- *                                                   in-memory reduce unit
- *     dpu_sdk_inmem_reduce(dst, src, count, dtype, op)
- *                                                   dst = op(dst, src) inside memory
- *     dpu_sdk_vector_reduce(dst, src, count, dtype, op, queue)
- *                                                   dst = op(dst, src) on vector ALU
- * ========================================================================= */
-#ifdef KCCL_HAVE_DPU_SDK
-#  include <dpu_sdk.h>
-   typedef dpu_sdk_device_t    dpu_dev_t;
-   typedef dpu_sdk_channel_t   dpu_p2p_t;
-   typedef dpu_sdk_rdma_ctx_t  dpu_rdma_t;
-   typedef dpu_sdk_mr_t        dpu_mr_t;
-   typedef dpu_sdk_queue_t     dpu_queue_t;
-   typedef dpu_sdk_atomic_t    dpu_atomic_t;
-#else
-   /* Opaque placeholders for the fallback build */
-   typedef void* dpu_dev_t;
-   typedef void* dpu_p2p_t;
-   typedef void* dpu_rdma_t;
-   typedef void* dpu_mr_t;
-   typedef void* dpu_queue_t;
-   typedef void* dpu_atomic_t;
-#endif
+#include "kccl_plugin_dpu_ext.h"
+#include "dpu_rdma.h"
 
 /* =========================================================================
  * Internal types
@@ -123,119 +41,161 @@ typedef struct kccl_memory_s {
     void*        ptr;
     size_t       size;
     int          is_registered;
-    dpu_mr_t     mr_handle;
-    uint32_t     rkey;
-    uint64_t     remote_addr;
+    void*        rdma_mh;          /* RDMA registration, NULL without RDMA */
 } dpu_memory_t;
 
 typedef struct kccl_channel_s {
-    int          peer_rank;
-    int          local_rank;      /* our rank: signal() credits the sender's slot */
-    int          transport;       /* KCCL_TRANSPORT_INTRA_NODE / INTER_NODE */
-    dpu_p2p_t    p2p_handle;
-    dpu_rdma_t   rdma_ctx;
+    int             peer_rank;
+    int             local_rank;      /* our rank: signal() credits the sender's slot */
+    int             transport;       /* KCCL_TRANSPORT_INTRA_NODE / INTER_NODE */
 } dpu_channel_t;
 
 typedef struct kccl_semaphore_s {
     volatile atomic_uint_fast64_t count[DPU_SEM_MAX_RANKS];
     int             owner_rank;
-    dpu_atomic_t    counter_handle;
-    uint64_t        remote_addr;
-    uint32_t        rkey;
 } dpu_semaphore_t;
-
-typedef struct kccl_stream_s {
-    dpu_queue_t queue;
-} dpu_stream_t;
 
 /* Global plugin state */
 static struct {
-    int             initialized;
-    kccl_config_t   cfg;
-    pthread_mutex_t lock;
-    dpu_dev_t       device;
+    int                  initialized;
+    int                  live;          /* inits not yet matched by a finalize */
+    kccl_config_t        cfg;
+    pthread_mutex_t      lock;
+    void*                rdma;          /* open RDMA device, NULL: CPU fallback */
+    int                  rdma_refs;     /* kccl_dpu_init() + one per live init */
 } g_dpu = {
     .initialized = 0,
     .lock        = PTHREAD_MUTEX_INITIALIZER,
 };
 
 /* =========================================================================
- * Helper macros
- * ========================================================================= */
-
-#ifdef KCCL_HAVE_DPU_SDK
-#  define DPU_SDK_OK(expr) ((expr) == DPU_SDK_SUCCESS ? KCCL_SUCCESS : KCCL_ERR_TRANSPORT)
-#endif
-
-/* =========================================================================
  * Lifecycle
  * ========================================================================= */
 
+/* Caller holds g_dpu.lock. */
+static void rdma_release_locked(void) {
+    if (g_dpu.rdma_refs > 0 && --g_dpu.rdma_refs == 0) {
+        dpu_rdma_close(g_dpu.rdma);
+        g_dpu.rdma = NULL;
+    }
+}
+
+/* The open RDMA device, or NULL for the CPU fallback.  Stable while the
+ * caller holds a reference (a live init or kccl_dpu_init). */
+static void* rdma_get(void) {
+    pthread_mutex_lock(&g_dpu.lock);
+    void* r = g_dpu.rdma;
+    pthread_mutex_unlock(&g_dpu.lock);
+    return r;
+}
+
 static kccl_result_t dpu_init(kccl_config_t* cfg) {
     pthread_mutex_lock(&g_dpu.lock);
+    g_dpu.live++;
+    if (g_dpu.rdma) g_dpu.rdma_refs++;
     if (g_dpu.initialized) {
         pthread_mutex_unlock(&g_dpu.lock);
         return KCCL_SUCCESS;
     }
     g_dpu.cfg = *cfg;
-
-#ifdef KCCL_HAVE_DPU_SDK
-    if (dpu_sdk_device_open(cfg->device_id, &g_dpu.device) != DPU_SDK_SUCCESS) {
-        pthread_mutex_unlock(&g_dpu.lock);
-        fprintf(stderr, "[KCCL:dpu] dpu_sdk_device_open(dev=%d) failed\n", cfg->device_id);
-        return KCCL_ERR_INTERNAL;
-    }
-#endif
-
     g_dpu.initialized = 1;
+    const char* mode = g_dpu.rdma ? "rdma" : "CPU-fallback";
     pthread_mutex_unlock(&g_dpu.lock);
-    fprintf(stderr, "[KCCL:dpu] Initialized (device_id=%d, sdk=%s)\n",
-            cfg->device_id,
-#ifdef KCCL_HAVE_DPU_SDK
-            "vendor"
-#else
-            "CPU-fallback"
-#endif
-    );
+    fprintf(stderr, "[KCCL:dpu] Initialized (device_id=%d, transport=%s)\n",
+            cfg->device_id, mode);
     return KCCL_SUCCESS;
 }
 
 static kccl_result_t dpu_finalize(void) {
     pthread_mutex_lock(&g_dpu.lock);
-#ifdef KCCL_HAVE_DPU_SDK
-    if (g_dpu.initialized) dpu_sdk_device_close(g_dpu.device);
-#endif
-    g_dpu.initialized = 0;
+    if (g_dpu.live > 0) {
+        g_dpu.live--;
+        if (g_dpu.rdma) rdma_release_locked();
+    }
+    /* Every communicator calls finalize; reset only after the last one. */
+    if (g_dpu.live == 0) g_dpu.initialized = 0;
     pthread_mutex_unlock(&g_dpu.lock);
     return KCCL_SUCCESS;
+}
+
+/* =========================================================================
+ * Extension API (kccl_plugin_dpu_ext.h)
+ * ========================================================================= */
+
+kccl_result_t kccl_dpu_init(const char* options) {
+    if (!options) options = getenv("KCCL_DPU_OPTS");
+    pthread_mutex_lock(&g_dpu.lock);
+    kccl_result_t r;
+    if (g_dpu.live > 0 || g_dpu.rdma) {
+        fprintf(stderr, "[KCCL:dpu] kccl_dpu_init() must be called once, before "
+                        "any DPU communicator is created\n");
+        r = KCCL_ERR_INVALID_ARGUMENT;
+    } else {
+        void* rdma = NULL;
+        r = dpu_rdma_open(options, &rdma);
+        if (r == KCCL_ERR_NOT_SUPPORTED && !rdma)
+            fprintf(stderr, "[KCCL:dpu] RDMA unavailable (built without "
+                            "libibverbs, or no usable device)\n");
+        if (r == KCCL_SUCCESS) {
+            g_dpu.rdma      = rdma;
+            g_dpu.rdma_refs = 1;
+        }
+    }
+    pthread_mutex_unlock(&g_dpu.lock);
+    return r;
+}
+
+kccl_result_t kccl_dpu_finalize(void) {
+    pthread_mutex_lock(&g_dpu.lock);
+    kccl_result_t r = KCCL_ERR_NOT_INITIALIZED;
+    /* Only kccl_dpu_init()'s own reference may be dropped here. */
+    if (g_dpu.rdma && g_dpu.rdma_refs > g_dpu.live) {
+        rdma_release_locked();
+        r = KCCL_SUCCESS;
+    }
+    pthread_mutex_unlock(&g_dpu.lock);
+    return r;
 }
 
 /* =========================================================================
  * Memory management
  * ========================================================================= */
 
+static kccl_result_t rdma_reg_ptr(void* ptr, size_t len, void** mh) {
+    void* rdma = rdma_get();
+    *mh = NULL;
+    if (!rdma) return KCCL_SUCCESS;
+    return dpu_rdma_mem_reg(rdma, ptr, len, mh);
+}
+
+static void rdma_dereg_ptr(void* ptr, size_t len, void* mh) {
+    (void)ptr; (void)len;
+    void* rdma = rdma_get();
+    if (!rdma || !mh) return;
+    dpu_rdma_mem_dereg(rdma, mh);
+}
+
+static kccl_result_t rdma_reg(dpu_memory_t* m) {
+    return rdma_reg_ptr(m->ptr, m->size, &m->rdma_mh);
+}
+
+static void rdma_dereg(dpu_memory_t* m) {
+    rdma_dereg_ptr(m->ptr, m->size, m->rdma_mh);
+}
+
 static kccl_result_t dpu_mem_alloc(kccl_memory_t* handle_out,
                                     size_t size, kccl_mem_flags_t flags) {
     dpu_memory_t* m = calloc(1, sizeof(dpu_memory_t));
     if (!m) return KCCL_ERR_OUT_OF_MEMORY;
 
-#ifdef KCCL_HAVE_DPU_SDK
-    if (dpu_sdk_alloc_device_memory(&m->ptr, size) != DPU_SDK_SUCCESS) {
-        free(m); return KCCL_ERR_OUT_OF_MEMORY;
-    }
-    if (flags & (KCCL_MEM_PEER_READABLE | KCCL_MEM_PEER_WRITABLE)) {
-        dpu_sdk_register_mr(m->ptr, size, &m->mr_handle);
-        m->rkey        = dpu_sdk_get_rkey(m->mr_handle);
-        m->remote_addr = dpu_sdk_get_remote_addr(m->mr_handle);
-    }
-#else
     (void)flags;
     m->ptr = malloc(size);
     if (!m->ptr) { free(m); return KCCL_ERR_OUT_OF_MEMORY; }
     memset(m->ptr, 0, size);
-#endif
 
     m->size = size;
+    kccl_result_t r = rdma_reg(m);
+    if (r != KCCL_SUCCESS) { free(m->ptr); free(m); return r; }
     *handle_out = (kccl_memory_t)m;
     return KCCL_SUCCESS;
 }
@@ -243,12 +203,8 @@ static kccl_result_t dpu_mem_alloc(kccl_memory_t* handle_out,
 static kccl_result_t dpu_mem_free(kccl_memory_t handle) {
     dpu_memory_t* m = (dpu_memory_t*)handle;
     if (!m) return KCCL_ERR_INVALID_ARGUMENT;
-#ifdef KCCL_HAVE_DPU_SDK
-    if (m->mr_handle) dpu_sdk_deregister_mr(m->mr_handle);
-    dpu_sdk_free_device_memory(m->ptr);
-#else
+    rdma_dereg(m);
     free(m->ptr);
-#endif
     free(m);
     return KCCL_SUCCESS;
 }
@@ -262,11 +218,8 @@ static kccl_result_t dpu_mem_register(kccl_memory_t* handle_out,
     m->ptr           = ptr;
     m->size          = size;
     m->is_registered = 1;
-#ifdef KCCL_HAVE_DPU_SDK
-    dpu_sdk_register_mr(ptr, size, &m->mr_handle);
-    m->rkey        = dpu_sdk_get_rkey(m->mr_handle);
-    m->remote_addr = dpu_sdk_get_remote_addr(m->mr_handle);
-#endif
+    kccl_result_t r = rdma_reg(m);
+    if (r != KCCL_SUCCESS) { free(m); return r; }
     *handle_out = (kccl_memory_t)m;
     return KCCL_SUCCESS;
 }
@@ -274,9 +227,7 @@ static kccl_result_t dpu_mem_register(kccl_memory_t* handle_out,
 static kccl_result_t dpu_mem_deregister(kccl_memory_t handle) {
     dpu_memory_t* m = (dpu_memory_t*)handle;
     if (!m) return KCCL_ERR_INVALID_ARGUMENT;
-#ifdef KCCL_HAVE_DPU_SDK
-    if (m->mr_handle) dpu_sdk_deregister_mr(m->mr_handle);
-#endif
+    rdma_dereg(m);
     free(m);
     return KCCL_SUCCESS;
 }
@@ -298,13 +249,6 @@ static kccl_result_t dpu_channel_create(kccl_channel_t* ch_out,
     if (ch->local_rank < 0) ch->local_rank = 0;
     ch->transport = (int)transport;
 
-#ifdef KCCL_HAVE_DPU_SDK
-    if (transport == KCCL_TRANSPORT_INTRA_NODE)
-        dpu_sdk_p2p_channel_open(peer_rank, &ch->p2p_handle);
-    else
-        dpu_sdk_rdma_channel_open(peer_rank, &ch->rdma_ctx);
-#endif
-
     *ch_out = (kccl_channel_t)ch;
     return KCCL_SUCCESS;
 }
@@ -312,12 +256,6 @@ static kccl_result_t dpu_channel_create(kccl_channel_t* ch_out,
 static kccl_result_t dpu_channel_destroy(kccl_channel_t ch) {
     dpu_channel_t* c = (dpu_channel_t*)ch;
     if (!c) return KCCL_ERR_INVALID_ARGUMENT;
-#ifdef KCCL_HAVE_DPU_SDK
-    if (c->transport == KCCL_TRANSPORT_INTRA_NODE)
-        dpu_sdk_p2p_channel_close(c->p2p_handle);
-    else
-        dpu_sdk_rdma_channel_close(c->rdma_ctx);
-#endif
     free(c);
     return KCCL_SUCCESS;
 }
@@ -332,11 +270,6 @@ static kccl_result_t dpu_sem_create(kccl_semaphore_t* sem_out,
     dpu_semaphore_t* s = calloc(1, sizeof(dpu_semaphore_t));
     if (!s) return KCCL_ERR_OUT_OF_MEMORY;
     for (int i = 0; i < DPU_SEM_MAX_RANKS; i++) atomic_init(&s->count[i], 0);
-#ifdef KCCL_HAVE_DPU_SDK
-    dpu_sdk_alloc_atomic_counter(&s->counter_handle);
-    s->remote_addr = dpu_sdk_get_atomic_addr(s->counter_handle);
-    s->rkey        = dpu_sdk_get_atomic_rkey(s->counter_handle);
-#endif
     *sem_out = (kccl_semaphore_t)s;
     return KCCL_SUCCESS;
 }
@@ -344,9 +277,6 @@ static kccl_result_t dpu_sem_create(kccl_semaphore_t* sem_out,
 static kccl_result_t dpu_sem_destroy(kccl_semaphore_t sem) {
     dpu_semaphore_t* s = (dpu_semaphore_t*)sem;
     if (!s) return KCCL_ERR_INVALID_ARGUMENT;
-#ifdef KCCL_HAVE_DPU_SDK
-    dpu_sdk_free_atomic_counter(s->counter_handle);
-#endif
     free(s);
     return KCCL_SUCCESS;
 }
@@ -377,33 +307,10 @@ static kccl_result_t dpu_put(kccl_channel_t channel,
     if (!local_buf || !local_buf->ptr || size == 0)
         return KCCL_ERR_INVALID_ARGUMENT;
 
-#ifdef KCCL_HAVE_DPU_SDK
-    dpu_channel_t* ch = (dpu_channel_t*)channel;
-    dpu_memory_t*  rm = (dpu_memory_t*)(remote_buf ? remote_buf->mem_handle : NULL);
-    dpu_stream_t*  st = (dpu_stream_t*)stream;
-
-    if (ch && ch->transport == KCCL_TRANSPORT_INTRA_NODE) {
-        return DPU_SDK_OK(dpu_sdk_p2p_dma_transfer(
-            ch->p2p_handle,
-            local_buf->ptr,
-            rm ? rm->remote_addr : (uint64_t)remote_buf->ptr,
-            size,
-            st ? st->queue : NULL
-        ));
-    } else if (ch) {
-        return DPU_SDK_OK(dpu_sdk_rdma_write(
-            ch->rdma_ctx,
-            local_buf->ptr,
-            rm->rkey, rm->remote_addr, size
-        ));
-    }
-    return KCCL_ERR_INTERNAL;
-#else
     (void)channel; (void)stream;
     if (remote_buf && remote_buf->ptr && remote_buf->ptr != local_buf->ptr)
         memcpy(remote_buf->ptr, local_buf->ptr, size);
     return KCCL_SUCCESS;
-#endif
 }
 
 static kccl_result_t dpu_get(kccl_channel_t channel,
@@ -416,17 +323,9 @@ static kccl_result_t dpu_get(kccl_channel_t channel,
     if (!local_buf || !remote_buf || !local_buf->ptr || !remote_buf->ptr)
         return KCCL_ERR_INVALID_ARGUMENT;
 
-#ifdef KCCL_HAVE_DPU_SDK
-    dpu_channel_t* ch = (dpu_channel_t*)channel;
-    dpu_memory_t*  rm = (dpu_memory_t*)remote_buf->mem_handle;
-    (void)stream;
-    return DPU_SDK_OK(dpu_sdk_rdma_read(ch->rdma_ctx, local_buf->ptr,
-                                        rm->rkey, rm->remote_addr, size));
-#else
     (void)channel; (void)stream;
     memcpy(local_buf->ptr, remote_buf->ptr, size);
     return KCCL_SUCCESS;
-#endif
 }
 
 static kccl_result_t dpu_signal(kccl_channel_t channel,
@@ -445,9 +344,6 @@ static kccl_result_t dpu_signal(kccl_channel_t channel,
         return KCCL_ERR_NOT_INITIALIZED;
     }
 
-#ifdef KCCL_HAVE_DPU_SDK
-    return DPU_SDK_OK(dpu_sdk_rdma_atomic_fetch_add(ch->rdma_ctx, s->rkey, s->remote_addr, 1ULL));
-#else
     /* Credit our own slot in the receiver's semaphore, so the receiver can
      * tell this signal apart from one sent by a different peer in the same
      * step. */
@@ -455,7 +351,6 @@ static kccl_result_t dpu_signal(kccl_channel_t channel,
              ? ch->local_rank : 0;
     atomic_fetch_add_explicit(&s->count[me], 1, memory_order_release);
     return KCCL_SUCCESS;
-#endif
 }
 
 static kccl_result_t dpu_wait(kccl_channel_t channel,
@@ -468,10 +363,6 @@ static kccl_result_t dpu_wait(kccl_channel_t channel,
     if (!sem) return KCCL_ERR_INVALID_ARGUMENT;
     dpu_semaphore_t* s = (dpu_semaphore_t*)sem;
 
-#ifdef KCCL_HAVE_DPU_SDK
-    (void)src_rank;
-    return DPU_SDK_OK(dpu_sdk_poll_semaphore(s->counter_handle, expected, timeout_us));
-#else
     /* Only count signals from the peer we are actually waiting on. */
     const int src = (src_rank >= 0 && src_rank < DPU_SEM_MAX_RANKS) ? src_rank : 0;
     struct timespec t0, tn;
@@ -498,7 +389,6 @@ static kccl_result_t dpu_wait(kccl_channel_t channel,
         }
         sched_yield();
     }
-#endif
 }
 
 static kccl_result_t dpu_read(kccl_channel_t channel,
@@ -512,15 +402,8 @@ static kccl_result_t dpu_read(kccl_channel_t channel,
         return KCCL_ERR_INVALID_ARGUMENT;
     if (offset + size > remote_buf->size) return KCCL_ERR_INVALID_ARGUMENT;
 
-#ifdef KCCL_HAVE_DPU_SDK
-    dpu_memory_t* rm = (dpu_memory_t*)remote_buf->mem_handle;
-    return DPU_SDK_OK(dpu_sdk_rdma_read(((dpu_channel_t*)channel)->rdma_ctx,
-                                        local_buf->ptr, rm->rkey,
-                                        rm->remote_addr + offset, size));
-#else
     memcpy(local_buf->ptr, (char*)remote_buf->ptr + offset, size);
     return KCCL_SUCCESS;
-#endif
 }
 
 static kccl_result_t dpu_write(kccl_channel_t channel,
@@ -534,15 +417,8 @@ static kccl_result_t dpu_write(kccl_channel_t channel,
         return KCCL_ERR_INVALID_ARGUMENT;
     if (offset + size > remote_buf->size) return KCCL_ERR_INVALID_ARGUMENT;
 
-#ifdef KCCL_HAVE_DPU_SDK
-    dpu_memory_t* rm = (dpu_memory_t*)remote_buf->mem_handle;
-    return DPU_SDK_OK(dpu_sdk_rdma_write(((dpu_channel_t*)channel)->rdma_ctx,
-                                         local_buf->ptr, rm->rkey,
-                                         rm->remote_addr + offset, size));
-#else
     memcpy((char*)remote_buf->ptr + offset, local_buf->ptr, size);
     return KCCL_SUCCESS;
-#endif
 }
 
 static kccl_result_t dpu_reduce(kccl_channel_t channel,
@@ -557,18 +433,6 @@ static kccl_result_t dpu_reduce(kccl_channel_t channel,
     if (!dst_buf || !src_buf || !dst_buf->ptr || !src_buf->ptr)
         return KCCL_ERR_INVALID_ARGUMENT;
 
-#ifdef KCCL_HAVE_DPU_SDK
-    dpu_stream_t* st = (dpu_stream_t*)stream;
-    /* In-memory reduce when both buffers live in the same memory bank */
-    if (dpu_sdk_is_inmem_address(dst_buf->ptr) && dpu_sdk_is_inmem_address(src_buf->ptr)) {
-        return DPU_SDK_OK(dpu_sdk_inmem_reduce(dst_buf->ptr, src_buf->ptr, count, dtype, op));
-    }
-    /* Vector ALU reduce */
-    return DPU_SDK_OK(dpu_sdk_vector_reduce(dst_buf->ptr, src_buf->ptr, count,
-                                            (dpu_sdk_dtype_t)dtype,
-                                            (dpu_sdk_reduce_op_t)op,
-                                            st ? st->queue : NULL));
-#else
     (void)stream;
     /* CPU scalar fallback */
 #define _REDUCE(T)                                                         \
@@ -594,7 +458,6 @@ static kccl_result_t dpu_reduce(kccl_channel_t channel,
     }
 #undef _REDUCE
     return KCCL_SUCCESS;
-#endif
 }
 
 static kccl_result_t dpu_broadcast(kccl_channel_t channel,
@@ -608,24 +471,13 @@ static kccl_result_t dpu_broadcast(kccl_channel_t channel,
     (void)root_rank;
     if (!buf || !buf->ptr) return KCCL_ERR_INVALID_ARGUMENT;
     size_t nbytes = count * kccl_dtype_size(dtype);
-#ifdef KCCL_HAVE_DPU_SDK
-    /* Implemented via put */
-    return dpu_put(channel, -1, buf, buf, nbytes, stream);
-#else
     (void)channel; (void)nbytes; (void)stream;
     return KCCL_SUCCESS;
-#endif
 }
 
 static kccl_result_t dpu_stream_sync(kccl_stream_t stream) {
-#ifdef KCCL_HAVE_DPU_SDK
-    if (!stream) return KCCL_SUCCESS;
-    dpu_stream_t* st = (dpu_stream_t*)stream;
-    return DPU_SDK_OK(dpu_sdk_queue_sync(st->queue));
-#else
     (void)stream;
     return KCCL_SUCCESS;
-#endif
 }
 
 /* =========================================================================
