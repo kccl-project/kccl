@@ -29,6 +29,7 @@
 #include <arpa/inet.h>
 #include <endian.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -60,6 +61,11 @@ typedef struct {
     dr_mr_slot_t*    mrs;
     int                 nmrs;
     int                 cap_mrs;
+
+    pthread_mutex_t     comm_lock;     /* comms, for routing async events */
+    struct dr_comm*  comms;
+    pthread_mutex_t     async_lock;    /* one thread drains the event queue */
+    int                 device_fatal;  /* atomic */
 } dr_ctx_t;
 
 /* Whole string is a non-negative decimal int. */
@@ -173,6 +179,8 @@ void dpu_rdma_close(void* bctx) {
     if (v->pd)  ibv_dealloc_pd(v->pd);
     if (v->ctx) ibv_close_device(v->ctx);
     pthread_mutex_destroy(&v->mr_lock);
+    pthread_mutex_destroy(&v->comm_lock);
+    pthread_mutex_destroy(&v->async_lock);
     free(v);
 }
 
@@ -268,9 +276,20 @@ kccl_result_t dpu_rdma_open(const char* options, void** bctx) {
     dr_ctx_t* v = calloc(1, sizeof(*v));
     if (!v) return KCCL_ERR_OUT_OF_MEMORY;
     pthread_mutex_init(&v->mr_lock, NULL);
+    pthread_mutex_init(&v->comm_lock, NULL);
+    pthread_mutex_init(&v->async_lock, NULL);
 
     r = open_device(v, name, port);
     if (r == KCCL_SUCCESS) r = select_port_and_gid(v, gid_index);
+    if (r == KCCL_SUCCESS) {
+        /* Async events are drained from the progress loops, never waited for. */
+        int fl = fcntl(v->ctx->async_fd, F_GETFL);
+        if (fl < 0 || fcntl(v->ctx->async_fd, F_SETFL, fl | O_NONBLOCK) < 0) {
+            fprintf(stderr, "[KCCL:dpu] rdma: cannot make the async event fd "
+                            "non-blocking: %s\n", strerror(errno));
+            r = KCCL_ERR_TRANSPORT;
+        }
+    }
     if (r == KCCL_SUCCESS) {
         v->pd = ibv_alloc_pd(v->ctx);
         if (!v->pd) {
@@ -375,7 +394,8 @@ typedef struct {
     uint32_t rkey;
 } dr_window_t;
 
-typedef struct {
+typedef struct dr_comm {
+    struct dr_comm* next;     /* in dr_ctx_t.comms */
     dr_ctx_t*    v;
     int             rank;
     int             nranks;
@@ -391,6 +411,8 @@ typedef struct {
     int             rq_depth;
     uint64_t        timeout_ns;
     kccl_result_t   error;       /* sticky: the QPs are unusable after a failure */
+    int             async_error; /* atomic: set from another thread's event drain */
+    unsigned        async_tick;
 } dr_comm_t;
 
 static int env_uint(const char* name, int def) {
@@ -411,6 +433,74 @@ static uint64_t now_ns(void) {
 static kccl_result_t fail(dr_comm_t* c, kccl_result_t r) {
     if (c->error == KCCL_SUCCESS) c->error = r;
     return r;
+}
+
+/* The communicator's sticky error, including one an async event reported. */
+static kccl_result_t comm_error(dr_comm_t* c) {
+    if (c->error == KCCL_SUCCESS &&
+        (__atomic_load_n(&c->async_error, __ATOMIC_ACQUIRE) ||
+         __atomic_load_n(&c->v->device_fatal, __ATOMIC_ACQUIRE)))
+        c->error = KCCL_ERR_TRANSPORT;
+    return c->error;
+}
+
+/* Peer the QP connects to in c, or -1 if c does not own it. */
+static int qp_peer(const dr_comm_t* c, const struct ibv_qp* qp) {
+    for (int p = 0; p < c->nranks; p++)
+        if (c->qp[p] && c->qp[p] == qp) return p;
+    return -1;
+}
+
+/* Route one async event to the communicator that owns its QP or CQ. */
+static void handle_async(dr_ctx_t* v, const struct ibv_async_event* ev) {
+    const char* what = ibv_event_type_str(ev->event_type);
+    switch (ev->event_type) {
+    case IBV_EVENT_QP_FATAL:
+    case IBV_EVENT_QP_REQ_ERR:
+    case IBV_EVENT_QP_ACCESS_ERR:
+    case IBV_EVENT_CQ_ERR:
+        pthread_mutex_lock(&v->comm_lock);
+        for (dr_comm_t* c = v->comms; c; c = c->next) {
+            const int peer = ev->event_type == IBV_EVENT_CQ_ERR
+                           ? -1 : qp_peer(c, ev->element.qp);
+            if (ev->event_type == IBV_EVENT_CQ_ERR
+                ? ev->element.cq != c->scq && ev->element.cq != c->rcq
+                : peer < 0)
+                continue;
+            __atomic_store_n(&c->async_error, 1, __ATOMIC_RELEASE);
+            if (peer >= 0)
+                fprintf(stderr, "[KCCL:dpu] rdma: rank %d: %s on the QP to peer %d\n",
+                        c->rank, what, peer);
+            else
+                fprintf(stderr, "[KCCL:dpu] rdma: rank %d: %s\n", c->rank, what);
+        }
+        pthread_mutex_unlock(&v->comm_lock);
+        break;
+    case IBV_EVENT_DEVICE_FATAL:
+        __atomic_store_n(&v->device_fatal, 1, __ATOMIC_RELEASE);
+        fprintf(stderr, "[KCCL:dpu] rdma: %s: %s\n", v->dev_name, what);
+        break;
+    case IBV_EVENT_PORT_ERR:
+    case IBV_EVENT_PORT_ACTIVE:
+    case IBV_EVENT_GID_CHANGE:
+        fprintf(stderr, "[KCCL:dpu] rdma: %s port %d: %s\n", v->dev_name,
+                ev->element.port_num, what);
+        break;
+    default:
+        break;
+    }
+}
+
+/* Drain pending async events without blocking.  Every event is acked, or
+ * destroying its QP or CQ would hang. */
+static void poll_async(dr_ctx_t* v) {
+    if (pthread_mutex_trylock(&v->async_lock) != 0) return;
+    struct ibv_async_event ev;
+    while (ibv_get_async_event(v->ctx, &ev) == 0) {
+        handle_async(v, &ev);
+        ibv_ack_async_event(&ev);
+    }
+    pthread_mutex_unlock(&v->async_lock);
 }
 
 static void log_wc(dr_comm_t* c, const struct ibv_wc* wc) {
@@ -447,6 +537,9 @@ static kccl_result_t post_recvs(dr_comm_t* c, int peer, int n) {
 static kccl_result_t progress_recv(dr_comm_t* c) {
     struct ibv_wc wc[16];
     int n;
+    if ((++c->async_tick & 255) == 0) poll_async(c->v);
+    kccl_result_t e = comm_error(c);
+    if (e != KCCL_SUCCESS) return e;
     while ((n = ibv_poll_cq(c->rcq, 16, wc)) > 0) {
         for (int i = 0; i < n; i++) {
             const int peer = WR_PEER(wc[i].wr_id);
@@ -526,7 +619,8 @@ static kccl_result_t post_send(dr_comm_t* c, int peer, struct ibv_send_wr* wr) {
 }
 
 static kccl_result_t check_peer(dr_comm_t* c, int peer) {
-    if (c->error != KCCL_SUCCESS) return c->error;
+    kccl_result_t e = comm_error(c);
+    if (e != KCCL_SUCCESS) return e;
     if (peer < 0 || peer >= c->nranks || !c->qp[peer]) return KCCL_ERR_INVALID_ARGUMENT;
     return KCCL_SUCCESS;
 }
@@ -622,7 +716,6 @@ kccl_result_t dpu_rdma_signal(void* bcomm, int peer) {
 
 kccl_result_t dpu_rdma_signal_count(void* bcomm, int peer, uint64_t* count) {
     dr_comm_t* c = bcomm;
-    if (c->error != KCCL_SUCCESS) return c->error;
     if (peer < 0 || peer >= c->nranks || !count) return KCCL_ERR_INVALID_ARGUMENT;
     kccl_result_t r = progress_recv(c);
     *count = c->recv_count[peer];
@@ -631,7 +724,8 @@ kccl_result_t dpu_rdma_signal_count(void* bcomm, int peer, uint64_t* count) {
 
 kccl_result_t dpu_rdma_quiesce(void* bcomm) {
     dr_comm_t* c = bcomm;
-    if (c->error != KCCL_SUCCESS) return c->error;
+    kccl_result_t e = comm_error(c);
+    if (e != KCCL_SUCCESS) return e;
     for (int p = 0; p < c->nranks; p++) {
         if (!c->qp[p] || c->unsignaled[p] == 0) continue;
         struct ibv_sge sge;
@@ -650,6 +744,10 @@ kccl_result_t dpu_rdma_quiesce(void* bcomm) {
 void dpu_rdma_comm_close(void* bcomm) {
     dr_comm_t* c = bcomm;
     if (!c) return;
+    pthread_mutex_lock(&c->v->comm_lock);
+    for (dr_comm_t** pp = &c->v->comms; *pp; pp = &(*pp)->next)
+        if (*pp == c) { *pp = c->next; break; }
+    pthread_mutex_unlock(&c->v->comm_lock);
     for (int p = 0; c->qp && p < c->nranks; p++)
         if (c->qp[p]) ibv_destroy_qp(c->qp[p]);
     if (c->scq) ibv_destroy_cq(c->scq);
@@ -847,6 +945,10 @@ out:
         dpu_rdma_comm_close(c);
         return r;
     }
+    pthread_mutex_lock(&v->comm_lock);
+    c->next  = v->comms;
+    v->comms = c;
+    pthread_mutex_unlock(&v->comm_lock);
     *bcomm = c;
     return KCCL_SUCCESS;
 }
