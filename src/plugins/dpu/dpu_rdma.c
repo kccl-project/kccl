@@ -17,6 +17,7 @@
  *   KCCL_DPU_IB_RETRY_CNT             transport retries (7)
  *   KCCL_DPU_RECV_DEPTH               receive WRs posted per peer (512)
  *   KCCL_DPU_SEND_TIMEOUT_MS          give up on a completion after (20000)
+ *   KCCL_DPU_WR_BYTES                 largest RDMA write per WR (262144)
  *
  * signal() is an RDMA_WRITE_WITH_IMM carrying the sender's rank on the same
  * QP as the data, so its arrival at the peer implies the earlier writes have
@@ -379,6 +380,7 @@ static int dr_lkey(dr_ctx_t* v, const void* ptr, size_t len, uint32_t* lkey) {
 #define DR_SQ_DEPTH      256
 #define DR_SIGNAL_EVERY  64           /* retire unsignaled WRs this often */
 #define DR_MAX_WR_BYTES  (1u << 30)
+#define DR_PUT_WR_BYTES  (256u << 10)
 #define DR_REC_VERSION   2u
 
 enum { WR_RECV = 0, WR_PUT, WR_SIGNAL, WR_GET, WR_FENCE };
@@ -409,6 +411,7 @@ typedef struct dr_comm {
     struct ibv_mr*  sig_mr;
     dr_window_t*    sig_win;     /* [nranks] the peers' sig_buf */
     int             rq_depth;
+    uint32_t        wr_bytes;
     uint64_t        timeout_ns;
     kccl_result_t   error;       /* sticky: the QPs are unusable after a failure */
     int             async_error; /* atomic: set from another thread's event drain */
@@ -641,8 +644,7 @@ kccl_result_t dpu_rdma_put(void* bcomm, int peer, const void* src,
         return KCCL_ERR_INVALID_ARGUMENT;
 
     for (size_t off = 0; off < size; ) {
-        const uint32_t len = (uint32_t)(size - off < DR_MAX_WR_BYTES
-                                        ? size - off : DR_MAX_WR_BYTES);
+        const uint32_t len = (uint32_t)(size - off < c->wr_bytes ? size - off : c->wr_bytes);
         struct ibv_sge sge = { .addr = (uint64_t)(uintptr_t)src + off,
                                .length = len, .lkey = lkey };
         const int signaled = ++c->unsignaled[peer] >= DR_SIGNAL_EVERY;
@@ -876,6 +878,9 @@ kccl_result_t dpu_rdma_comm_open(void* bctx, int nranks, int rank,
     c->sig_win    = calloc((size_t)nranks, sizeof(*c->sig_win));
     c->sig_buf    = calloc(1, 64);
     c->timeout_ns = (uint64_t)env_uint("KCCL_DPU_SEND_TIMEOUT_MS", 20000) * 1000000ull;
+    /* Large WRs halve bidirectional throughput on some NICs. */
+    c->wr_bytes   = (uint32_t)env_uint("KCCL_DPU_WR_BYTES", DR_PUT_WR_BYTES);
+    if (c->wr_bytes == 0 || c->wr_bytes > DR_MAX_WR_BYTES) c->wr_bytes = DR_PUT_WR_BYTES;
 
     const size_t rec_size = sizeof(dr_conn_rec_t) + 2 * sizeof(uint32_t) * (size_t)nranks;
     dr_conn_rec_t* mine = calloc(1, rec_size);

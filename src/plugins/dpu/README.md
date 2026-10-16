@@ -58,6 +58,7 @@ mpirun -np 2 -H hostA,hostB -x KCCL_DPU_IB_DEV=<dev> ./examples/dpu_collectives_
 | | `KCCL_DPU_TC`, `KCCL_DPU_SL` | 0 |
 | | `KCCL_DPU_IB_TIMEOUT` | 16 |
 | | `KCCL_DPU_SEND_TIMEOUT_MS` | 20000 |
+| | `KCCL_DPU_WR_BYTES` (largest RDMA write per work request) | 262144 |
 
 `KCCL_DPU_IB_TIMEOUT` is the local ACK timeout exponent (4.096 us x 2^n,
 about 268 ms at 16); a lost packet can cost one such timeout. Keep the
