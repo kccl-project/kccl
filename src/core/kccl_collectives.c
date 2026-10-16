@@ -396,8 +396,8 @@ static kccl_result_t kccl_allreduce_ring_phases(
             "[KCCL] allreduce_ring: peer_bufs[%d] not set. "
             "Call kccl_comm_register_peer_buf or kccl_comm_exchange_peer_info first.\n",
             send_to);
-        free(work);
-        return KCCL_ERR_INVALID_ARGUMENT;
+        ret = KCCL_ERR_INVALID_ARGUMENT;
+        goto cleanup;
     }
 
     /* ── Phase 1: ReduceScatter ──────────────────────────────────────────
