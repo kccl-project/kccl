@@ -60,6 +60,7 @@ DPU_RDMA_API kccl_result_t dpu_rdma_get(void* vcomm, int peer, void* dst,
 DPU_RDMA_API kccl_result_t dpu_rdma_signal(void* vcomm, int peer);
 DPU_RDMA_API kccl_result_t dpu_rdma_signal_count(void* vcomm, int peer, uint64_t* count);
 DPU_RDMA_API kccl_result_t dpu_rdma_quiesce(void* vcomm);
+DPU_RDMA_API void          dpu_rdma_dump(void* vcomm, int peer);
 
 #else
 
@@ -93,6 +94,7 @@ static inline kccl_result_t dpu_rdma_signal(void* c, int p) {
 static inline kccl_result_t dpu_rdma_signal_count(void* c, int p, uint64_t* n) {
     (void)c; (void)p; (void)n; return KCCL_ERR_NOT_SUPPORTED;
 }
+static inline void dpu_rdma_dump(void* c, int p) { (void)c; (void)p; }
 static inline kccl_result_t dpu_rdma_quiesce(void* c) {
     (void)c; return KCCL_ERR_NOT_SUPPORTED;
 }

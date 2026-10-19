@@ -515,7 +515,8 @@ static int dr_lkey(dr_ctx_t* v, const void* ptr, size_t len, uint32_t* lkey) {
 enum { WR_RECV = 0, WR_PUT, WR_SIGNAL, WR_GET, WR_FENCE };
 #define WR_ID(peer, kind) (((uint64_t)(kind) << 32) | (uint32_t)(peer))
 #define WR_PEER(id)       ((int)(uint32_t)(id))
-#define WR_KIND(id)       ((int)((id) >> 32))
+#define WR_KIND(id)       ((int)(((id) >> 32) & 0xffff))
+#define WR_SIGNALED       (1ull << 63)  /* set by post_send() on signaled WRs */
 
 static const char* const wr_kind_name[] = { "recv", "put", "signal", "get", "fence" };
 
@@ -535,6 +536,10 @@ typedef struct dr_comm {
     struct ibv_qp** qp;          /* [nranks], NULL for this rank */
     int*            unsignaled;  /* [nranks] WRs posted since the last signaled one */
     int*            inflight;    /* [nranks] signaled WRs not yet completed */
+    uint64_t*       posted;      /* [nranks] WRs posted */
+    uint64_t*       retired;     /* [nranks] WRs known complete */
+    uint64_t*       marks;       /* [nranks][DR_SQ_DEPTH] `posted` after each
+                                    signaled WR still in flight, oldest first */
     uint64_t*       recv_count;  /* [nranks] signals received from each rank */
     dr_window_t* win;         /* [nranks] windows the peers exposed */
     char*           sig_buf;     /* scratch byte that signals and fences write */
@@ -673,12 +678,57 @@ static kccl_result_t post_recvs(dr_comm_t* c, int peer, int n) {
     return KCCL_SUCCESS;
 }
 
+/* Retire whatever send completions are ready; *n gets how many. */
+static kccl_result_t reap_send(dr_comm_t* c, int* n) {
+    struct ibv_wc wc[16];
+    *n = ibv_poll_cq(c->scq, 16, wc);
+    if (*n < 0) {
+        fprintf(stderr, "[KCCL:dpu] rdma: polling the send CQ failed\n");
+        return fail(c, KCCL_ERR_TRANSPORT);
+    }
+    /* Account for the whole batch before reporting an error in it, so that
+     * none of the completions taken off the CQ is lost. */
+    kccl_result_t r = KCCL_SUCCESS;
+    for (int i = 0; i < *n; i++) {
+        const int p = WR_PEER(wc[i].wr_id);
+        /* An unsignaled WR completes only in error; it retires nothing. */
+        if (!(wc[i].wr_id & WR_SIGNALED)) {
+            if (r == KCCL_SUCCESS) {
+                log_wc(c, &wc[i]);
+                r = fail(c, KCCL_ERR_TRANSPORT);
+            }
+            continue;
+        }
+        if (p < 0 || p >= c->nranks || c->inflight[p] == 0) {
+            fprintf(stderr, "[KCCL:dpu] rdma: rank %d got an unexpected send "
+                            "completion for peer %d\n", c->rank, p);
+            if (r == KCCL_SUCCESS) r = fail(c, KCCL_ERR_INTERNAL);
+            continue;
+        }
+        /* A signaled WR completes every WR posted before it. */
+        uint64_t* mk = &c->marks[(size_t)p * DR_SQ_DEPTH];
+        c->retired[p] = mk[0];
+        memmove(mk, mk + 1, (size_t)(c->inflight[p] - 1) * sizeof(*mk));
+        c->inflight[p]--;
+        if (wc[i].status != IBV_WC_SUCCESS && r == KCCL_SUCCESS) {
+            log_wc(c, &wc[i]);
+            r = fail(c, KCCL_ERR_TRANSPORT);
+        }
+    }
+    return r;
+}
+
 /* Count arrived signals and give each consumed receive back to its QP. */
 static kccl_result_t progress_recv(dr_comm_t* c) {
     struct ibv_wc wc[16];
     int n;
     if ((++c->async_tick & 255) == 0) poll_async(c->v);
     kccl_result_t e = comm_error(c);
+    if (e != KCCL_SUCCESS) return e;
+    /* Some providers hand queued sends to the device only while the send
+     * CQ is polled, so a rank waiting for its peer must poll it too or both
+     * can wait forever on sends neither has started. */
+    e = reap_send(c, &n);
     if (e != KCCL_SUCCESS) return e;
     while ((n = ibv_poll_cq(c->rcq, 16, wc)) > 0) {
         for (int i = 0; i < n; i++) {
@@ -720,6 +770,19 @@ static kccl_result_t progress_all(dr_comm_t* c) {
     return KCCL_SUCCESS;
 }
 
+/* Per-rail state toward peer, for diagnosing a stall. */
+static void dump_peer(dr_comm_t* c, int peer) {
+    dr_mcomm_t* m = c->m;
+    for (int i = 0; m && i < m->nrails; i++) {
+        dr_comm_t* r = m->rail[i];
+        fprintf(stderr, "[KCCL:dpu] rdma: rank %d rail %d peer %d: WRs posted %llu retired %llu, "
+                        "signaled in flight %d, signals received %llu\n",
+                r->rank, i, peer, (unsigned long long)r->posted[peer],
+                (unsigned long long)r->retired[peer], r->inflight[peer],
+                (unsigned long long)r->recv_count[peer]);
+    }
+}
+
 /* Reap send completions until at most `keep` signaled WRs to peer are
  * outstanding.  Completions on a QP arrive in posting order, so keep == 0
  * means every earlier WR to peer has completed.  Receives keep being
@@ -728,32 +791,17 @@ static kccl_result_t progress_all(dr_comm_t* c) {
 static kccl_result_t drain(dr_comm_t* c, int peer, int keep, int kind) {
     const uint64_t deadline = now_ns() + c->timeout_ns;
     while (c->inflight[peer] > keep) {
-        struct ibv_wc wc[16];
-        int n = ibv_poll_cq(c->scq, 16, wc);
-        if (n < 0) {
-            fprintf(stderr, "[KCCL:dpu] rdma: polling the send CQ failed\n");
-            return fail(c, KCCL_ERR_TRANSPORT);
-        }
-        for (int i = 0; i < n; i++) {
-            if (wc[i].status != IBV_WC_SUCCESS) {
-                log_wc(c, &wc[i]);
-                return fail(c, KCCL_ERR_TRANSPORT);
-            }
-            const int p = WR_PEER(wc[i].wr_id);
-            if (p < 0 || p >= c->nranks || c->inflight[p] == 0) {
-                fprintf(stderr, "[KCCL:dpu] rdma: rank %d got an unexpected send "
-                                "completion for peer %d\n", c->rank, p);
-                return fail(c, KCCL_ERR_INTERNAL);
-            }
-            c->inflight[p]--;
-        }
+        int n = 0;
+        kccl_result_t r = reap_send(c, &n);
+        if (r != KCCL_SUCCESS) return r;
         if (n > 0) continue;
-        kccl_result_t r = progress_all(c);
+        r = progress_all(c);
         if (r != KCCL_SUCCESS) return r;
         if (now_ns() > deadline) {
             fprintf(stderr, "[KCCL:dpu] rdma: rank %d timed out waiting for a %s "
                             "to peer %d (KCCL_DPU_SEND_TIMEOUT_MS)\n",
                     c->rank, wr_kind_name[kind], peer);
+            dump_peer(c, peer);
             return fail(c, KCCL_ERR_TIMEOUT);
         }
     }
@@ -762,12 +810,22 @@ static kccl_result_t drain(dr_comm_t* c, int peer, int keep, int kind) {
 
 static kccl_result_t post_send(dr_comm_t* c, int peer, struct ibv_send_wr* wr) {
     struct ibv_send_wr* bad;
+    /* Room in the send queue: unsignaled WRs hold their slots until a later
+     * signaled one completes.  One every DR_SIGNAL_EVERY is signaled, so
+     * with none in flight at most that many are outstanding. */
+    while (c->posted[peer] - c->retired[peer] >= DR_SQ_DEPTH - 1 && c->inflight[peer] > 0) {
+        kccl_result_t r = drain(c, peer, c->inflight[peer] - 1, WR_PUT);
+        if (r != KCCL_SUCCESS) return r;
+    }
+    if (wr->send_flags & IBV_SEND_SIGNALED) wr->wr_id |= WR_SIGNALED;
     if (ibv_post_send(c->qp[peer], wr, &bad)) {
         fprintf(stderr, "[KCCL:dpu] rdma: ibv_post_send to peer %d failed: %s\n",
                 peer, strerror(errno));
         return fail(c, KCCL_ERR_TRANSPORT);
     }
+    c->posted[peer]++;
     if (wr->send_flags & IBV_SEND_SIGNALED) {
+        c->marks[(size_t)peer * DR_SQ_DEPTH + c->inflight[peer]] = c->posted[peer];
         c->inflight[peer]++;
         c->unsignaled[peer] = 0;
     } else {
@@ -896,6 +954,10 @@ kccl_result_t dpu_rdma_signal(void* vcomm, int peer) {
     return KCCL_SUCCESS;
 }
 
+void dpu_rdma_dump(void* vcomm, int peer) {
+    dump_peer(((dr_mcomm_t*)vcomm)->rail[0], peer);
+}
+
 kccl_result_t dpu_rdma_signal_count(void* vcomm, int peer, uint64_t* count) {
     dr_mcomm_t* m = vcomm;
     if (peer < 0 || peer >= m->rail[0]->nranks || !count) return KCCL_ERR_INVALID_ARGUMENT;
@@ -946,6 +1008,9 @@ static void rail_comm_close(dr_comm_t* c) {
     free(c->qp);
     free(c->unsignaled);
     free(c->inflight);
+    free(c->posted);
+    free(c->retired);
+    free(c->marks);
     free(c->recv_count);
     free(c->win);
     if (c->sig_mr) ibv_dereg_mr(c->sig_mr);
@@ -1061,6 +1126,9 @@ static kccl_result_t rail_comm_open(dr_ctx_t* v, int nranks, int rank,
     c->qp         = calloc((size_t)nranks, sizeof(*c->qp));
     c->unsignaled = calloc((size_t)nranks, sizeof(*c->unsignaled));
     c->inflight   = calloc((size_t)nranks, sizeof(*c->inflight));
+    c->posted     = calloc((size_t)nranks, sizeof(*c->posted));
+    c->retired    = calloc((size_t)nranks, sizeof(*c->retired));
+    c->marks      = calloc((size_t)nranks * DR_SQ_DEPTH, sizeof(*c->marks));
     c->recv_count = calloc((size_t)nranks, sizeof(*c->recv_count));
     c->win        = calloc((size_t)nranks, sizeof(*c->win));
     c->sig_win    = calloc((size_t)nranks, sizeof(*c->sig_win));
@@ -1075,8 +1143,9 @@ static kccl_result_t rail_comm_open(dr_ctx_t* v, int nranks, int rank,
     char* all = calloc((size_t)nranks, rec_size);
     uint32_t* psn = calloc((size_t)nranks, sizeof(uint32_t));
     kccl_result_t r = KCCL_ERR_OUT_OF_MEMORY;
-    if (!c->qp || !c->unsignaled || !c->inflight || !c->recv_count || !c->win ||
-        !c->sig_win || !c->sig_buf || !mine || !all || !psn)
+    if (!c->qp || !c->unsignaled || !c->inflight || !c->posted || !c->retired ||
+        !c->marks || !c->recv_count || !c->win || !c->sig_win || !c->sig_buf ||
+        !mine || !all || !psn)
         goto out;
 
     struct ibv_device_attr da;
