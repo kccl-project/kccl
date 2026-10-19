@@ -2964,11 +2964,22 @@ kccl_result_t kccl_allgather(
     const size_t chunk     = count * elem_size;
     kccl_result_t ret      = KCCL_SUCCESS;
 
-    /* Place our own data */
+    /* Place our own data.  On the host, a sendbuf outside recvbuf is copied
+     * after the barrier, piece by piece, so that each piece's put overlaps
+     * the next copy; one inside recvbuf may be overwritten by peers once
+     * the barrier is passed, so it is copied first. */
+    char* own = (char*)recvbuf + (size_t)rank * chunk;
+    const char* src = sendbuf;
+    const uintptr_t s0 = (uintptr_t)sendbuf, r0 = (uintptr_t)recvbuf;
+    const int outside = s0 + chunk <= r0 || s0 >= r0 + (size_t)nranks * chunk;
+    const int host_copy_own = comm->device_type != KCCL_DEVICE_GPU &&
+                              nranks > 1 && outside;
     if (comm->device_type == KCCL_DEVICE_GPU && comm->ops->mem_copy)
-        comm->ops->mem_copy((char*)recvbuf + (size_t)rank * chunk, sendbuf, chunk);
-    else
-        memcpy((char*)recvbuf + (size_t)rank * chunk, sendbuf, chunk);
+        comm->ops->mem_copy(own, sendbuf, chunk);
+    else if (comm->device_type == KCCL_DEVICE_GPU)
+        memcpy(own, sendbuf, chunk);
+    else if (!host_copy_own && own != src)
+        host_copy(comm, own, sendbuf, chunk);
 
     if (nranks == 1) return KCCL_SUCCESS;
 
@@ -3001,7 +3012,17 @@ kccl_result_t kccl_allgather(
         int send_chunk = ((rank - step) % nranks + nranks) % nranks;
         size_t send_off = (size_t)send_chunk * chunk;
 
-        RING_PUT(send_to, recvbuf, peer_next_recv, send_off, chunk, dtype);
+        if (step == 0 && host_copy_own) {
+            size_t piece = ring_piece_bytes() / elem_size * elem_size;
+            if (piece == 0 || piece > chunk) piece = chunk;
+            for (size_t off = 0; off < chunk; off += piece) {
+                const size_t len = chunk - off < piece ? chunk - off : piece;
+                host_copy(comm, own + off, (const char*)sendbuf + off, len);
+                RING_PUT(send_to, recvbuf, peer_next_recv, send_off + off, len, dtype);
+            }
+        } else {
+            RING_PUT(send_to, recvbuf, peer_next_recv, send_off, chunk, dtype);
+        }
         RING_SYNC(send_to, recv_from);
     }
 
