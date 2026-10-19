@@ -197,6 +197,20 @@ kccl_result_t kccl_plugin_unload(kccl_plugin_ops_t* ops) {
  * Communicator management
  * ========================================================================= */
 
+/* Extensions of the plugin whose library holds `ops`, or NULL.  Looked up
+ * there by symbol, so a plugin built without them is never misread. */
+static const kccl_plugin_ext_t* plugin_ext(const kccl_plugin_ops_t* ops) {
+    Dl_info info;
+    if (!dladdr(ops, &info) || !info.dli_fname) return NULL;
+    void* h = dlopen(info.dli_fname, RTLD_LAZY | RTLD_NOLOAD);
+    if (!h) return NULL;
+    kccl_plugin_ext_fn fn = (kccl_plugin_ext_fn)dlsym(h, KCCL_PLUGIN_EXT_SYMBOL);
+    const kccl_plugin_ext_t* ext = fn ? fn() : NULL;
+    dlclose(h);
+    if (ext && (ext->size < sizeof(*ext) || !ext->signal_post || !ext->flush)) ext = NULL;
+    return ext;
+}
+
 kccl_result_t kccl_comm_create(
     kccl_comm_t*       comm_out,
     int                nranks,
@@ -216,6 +230,7 @@ kccl_result_t kccl_comm_create(
     comm->local_nranks = nranks;
     comm->device_type  = ops->device_type;
     comm->ops          = ops;
+    comm->ext          = plugin_ext(ops);
     comm->cfg          = cfg ? *cfg : g_kccl.default_cfg;
 
     /* One WAIT counter per source rank — see kccl_comm_internal.h. */

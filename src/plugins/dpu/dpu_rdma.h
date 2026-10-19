@@ -7,7 +7,7 @@
  * transport keeps the following:
  *  - Memory is host memory registered with dpu_rdma_mem_reg().
  *  - put() may complete asynchronously.  Its source may be reused once the
- *    next signal() to the same peer, or quiesce(), has returned.
+ *    next signal() or flush() to the same peer, or quiesce(), has returned.
  *  - signal() adds one to the peer's count of signals received from this
  *    rank, visible only after every earlier put() to that peer has landed.
  *  - get() returns with the data in place.
@@ -58,6 +58,10 @@ DPU_RDMA_API kccl_result_t dpu_rdma_put(void* vcomm, int peer, const void* src,
 DPU_RDMA_API kccl_result_t dpu_rdma_get(void* vcomm, int peer, void* dst,
                                           const void* src, size_t size);
 DPU_RDMA_API kccl_result_t dpu_rdma_signal(void* vcomm, int peer);
+/* As signal(), but returns once posted; flush() waits for everything sent
+ * to peer, after which put() sources may be reused. */
+DPU_RDMA_API kccl_result_t dpu_rdma_signal_post(void* vcomm, int peer);
+DPU_RDMA_API kccl_result_t dpu_rdma_flush(void* vcomm, int peer);
 DPU_RDMA_API kccl_result_t dpu_rdma_signal_count(void* vcomm, int peer, uint64_t* count);
 DPU_RDMA_API kccl_result_t dpu_rdma_quiesce(void* vcomm);
 DPU_RDMA_API void          dpu_rdma_dump(void* vcomm, int peer);
@@ -89,6 +93,12 @@ static inline kccl_result_t dpu_rdma_get(void* c, int p, void* d, const void* s,
     (void)c; (void)p; (void)d; (void)s; (void)n; return KCCL_ERR_NOT_SUPPORTED;
 }
 static inline kccl_result_t dpu_rdma_signal(void* c, int p) {
+    (void)c; (void)p; return KCCL_ERR_NOT_SUPPORTED;
+}
+static inline kccl_result_t dpu_rdma_signal_post(void* c, int p) {
+    (void)c; (void)p; return KCCL_ERR_NOT_SUPPORTED;
+}
+static inline kccl_result_t dpu_rdma_flush(void* c, int p) {
     (void)c; (void)p; return KCCL_ERR_NOT_SUPPORTED;
 }
 static inline kccl_result_t dpu_rdma_signal_count(void* c, int p, uint64_t* n) {

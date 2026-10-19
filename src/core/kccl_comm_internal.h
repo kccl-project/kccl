@@ -77,6 +77,9 @@ typedef struct kccl_comm_s {
     void*              scratch_ptr;
     size_t             scratch_size;
 
+    /* Optional plugin extensions (kccl_plugin_ext_t), NULL if none. */
+    const kccl_plugin_ext_t* ext;
+
     /* Host reduce/copy threads, started on first large host reduce. */
     struct kccl_host_pool* host_pool;
     int                host_pool_tried;

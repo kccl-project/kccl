@@ -121,6 +121,25 @@ kccl_plugin_ops_t* kccl_plugin_register(void);
 L2 프레임워크는 `dlopen()` 후 `dlsym(handle, "kccl_plugin_register")`로 이 함수를 찾는다.  
 이름이 다르면 플러그인 로드가 실패한다.
 
+### 선택 export 심볼: 확장 (`kccl_plugin_ext`)
+
+```c
+const kccl_plugin_ext_t* kccl_plugin_ext(void);   // 없어도 된다
+```
+
+`kccl_plugin_ops_t`는 끝에 필드를 붙이면 예전에 빌드된 플러그인과 크기가 달라지므로,
+새 hook은 별도 구조체 `kccl_plugin_ext_t`로 제공한다. 코어는 ops 테이블이 들어 있는
+라이브러리에서 이 심볼을 찾고, 앞의 `size` 필드로 플러그인이 채운 범위를 확인한다.
+심볼이 없으면 기존 경로를 그대로 쓴다.
+
+| 필드 | 의미 |
+|------|------|
+| `signal_post` | `signal()`과 순서 보장은 같지만(앞선 put이 모두 도착한 뒤 peer에 보임) 발행 즉시 반환한다 |
+| `flush` | 해당 peer로 보낸 put이 모두 끝날 때까지 기다린다. 이후 put 원본 버퍼를 재사용할 수 있다 |
+
+둘 다 제공하거나 둘 다 생략한다. 이 확장이 있으면 host ring AllReduce가 piece를
+`KCCL_RING_WINDOW`(기본 8)개까지 동시에 전송한다. K-DPU 플러그인이 구현 예시다.
+
 ---
 
 ## 3. 8 Primitive 구현 명세

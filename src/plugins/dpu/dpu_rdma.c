@@ -508,6 +508,7 @@ static int dr_lkey(dr_ctx_t* v, const void* ptr, size_t len, uint32_t* lkey) {
 #define DR_SQ_DEPTH      256
 #define DR_SIGNAL_EVERY  64           /* retire unsignaled WRs this often */
 #define DR_PUT_BATCHES   2            /* signaled put batches kept in flight */
+#define DR_POSTED_MAX    16           /* signaled WRs a posted signal may leave behind */
 #define DR_MAX_WR_BYTES  (1u << 30)
 #define DR_PUT_WR_BYTES  (256u << 10)
 #define DR_REC_VERSION   2u
@@ -930,7 +931,7 @@ static void sig_byte_wr(const dr_comm_t* c, int peer, struct ibv_send_wr* wr,
 
 /* One signal per rail, each ordered behind that rail's writes; the peer
  * counts a signal once it has arrived on every rail. */
-kccl_result_t dpu_rdma_signal(void* vcomm, int peer) {
+kccl_result_t dpu_rdma_signal_post(void* vcomm, int peer) {
     dr_mcomm_t* m = vcomm;
     for (int i = 0; i < m->nrails; i++) {
         kccl_result_t r = check_peer(m->rail[i], peer);
@@ -945,13 +946,70 @@ kccl_result_t dpu_rdma_signal(void* vcomm, int peer) {
         };
         sig_byte_wr(c, peer, &wr, &sge);
         kccl_result_t r = post_send(c, peer, &wr);
-        if (r != KCCL_SUCCESS) return r;
-    }
-    for (int i = 0; i < m->nrails; i++) {
-        kccl_result_t r = drain(m->rail[i], peer, 0, WR_SIGNAL);
+        if (r == KCCL_SUCCESS) r = drain(c, peer, DR_POSTED_MAX, WR_SIGNAL);
         if (r != KCCL_SUCCESS) return r;
     }
     return KCCL_SUCCESS;
+}
+
+/* After a failure the QPs are unusable.  Move them to the error state so
+ * the device stops reading our buffers, and reap what it flushes, so that
+ * nothing touches the caller's memory once flush() has returned. */
+static void abort_sends(dr_mcomm_t* m) {
+    for (int i = 0; i < m->nrails; i++) {
+        dr_comm_t* c = m->rail[i];
+        for (int p = 0; p < c->nranks; p++) {
+            struct ibv_qp_attr a = { .qp_state = IBV_QPS_ERR };
+            if (c->qp[p] && ibv_modify_qp(c->qp[p], &a, IBV_QP_STATE))
+                fprintf(stderr, "[KCCL:dpu] rdma: rank %d cannot stop the QP to peer "
+                                "%d: %s\n", c->rank, p, strerror(errno));
+        }
+    }
+    const uint64_t deadline = now_ns() + m->rail[0]->timeout_ns;
+    for (int i = 0; i < m->nrails; i++) {
+        dr_comm_t* c = m->rail[i];
+        for (int p = 0; p < c->nranks; p++) {
+            while (c->inflight[p] > 0 && now_ns() < deadline) {
+                int n;
+                reap_send(c, &n);
+                if (n < 0) break;
+            }
+            if (c->inflight[p] > 0)
+                fprintf(stderr, "[KCCL:dpu] rdma: rank %d: %d sends to peer %d still "
+                                "pending after the QP was stopped\n", c->rank,
+                        c->inflight[p], p);
+        }
+    }
+}
+
+kccl_result_t dpu_rdma_flush(void* vcomm, int peer) {
+    dr_mcomm_t* m = vcomm;
+    kccl_result_t r = KCCL_SUCCESS;
+    for (int i = 0; r == KCCL_SUCCESS && i < m->nrails; i++) {
+        dr_comm_t* c = m->rail[i];
+        r = check_peer(c, peer);
+        if (r == KCCL_SUCCESS && c->unsignaled[peer]) {
+            struct ibv_sge sge;
+            struct ibv_send_wr wr = {
+                .wr_id = WR_ID(peer, WR_FENCE), .opcode = IBV_WR_RDMA_WRITE,
+                .send_flags = IBV_SEND_SIGNALED,
+            };
+            sig_byte_wr(c, peer, &wr, &sge);
+            r = post_send(c, peer, &wr);
+        }
+    }
+    for (int i = 0; r == KCCL_SUCCESS && i < m->nrails; i++)
+        r = drain(m->rail[i], peer, 0, WR_FENCE);
+    if (r != KCCL_SUCCESS && r != KCCL_ERR_INVALID_ARGUMENT) abort_sends(m);
+    return r;
+}
+
+kccl_result_t dpu_rdma_signal(void* vcomm, int peer) {
+    dr_mcomm_t* m = vcomm;
+    kccl_result_t r = dpu_rdma_signal_post(vcomm, peer);
+    for (int i = 0; r == KCCL_SUCCESS && i < m->nrails; i++)
+        r = drain(m->rail[i], peer, 0, WR_SIGNAL);
+    return r;
 }
 
 void dpu_rdma_dump(void* vcomm, int peer) {
