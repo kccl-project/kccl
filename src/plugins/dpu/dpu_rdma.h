@@ -30,8 +30,9 @@
 
 #define DPU_RDMA_API __attribute__((visibility("hidden")))
 
-/* options: "dev=<name>[:<port>],gid=<n>"; NULL or missing keys fall back to
- * KCCL_DPU_IB_DEV and KCCL_DPU_GID_INDEX. */
+/* options: "dev=<name>[:<port>][+<name>[:<port>]...],gid=<n>"; NULL or
+ * missing keys fall back to KCCL_DPU_IB_DEV and KCCL_DPU_GID_INDEX.  Several
+ * devices are used together as rails. */
 DPU_RDMA_API kccl_result_t dpu_rdma_open(const char* options, void** vctx);
 DPU_RDMA_API void          dpu_rdma_close(void* vctx);
 

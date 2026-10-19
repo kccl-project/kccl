@@ -23,9 +23,10 @@ extern "C" {
 #endif
 
 /**
- * Open the RDMA device used by every DPU communicator in this process.
+ * Open the RDMA devices used by every DPU communicator in this process.
  *
- * @param options  "dev=<name>[:<port>],gid=<n>", or NULL for KCCL_DPU_OPTS.
+ * @param options  "dev=<name>[:<port>][+<name>[:<port>]...],gid=<n>", or NULL
+ *                 for KCCL_DPU_OPTS.  Several devices are used together.
  *                 Keys left out come from KCCL_DPU_IB_DEV and
  *                 KCCL_DPU_GID_INDEX, else the first device with an active
  *                 RoCE port and its first RoCE v2 IPv4 GID.
