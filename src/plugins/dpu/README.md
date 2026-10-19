@@ -92,6 +92,12 @@ and the n-th devices of two ranks must reach each other. With two 200 Gb/s
 ports, the host side needs more reduce threads and larger ring pieces
 (`KCCL_HOST_THREADS=8 KCCL_RING_PIECE_BYTES=2097152`).
 
+### Large buffers
+
+Back large windows and send buffers with 1 GiB hugetlb pages. With 4 KiB
+pages, address translation in the NIC can limit bandwidth for registered
+buffers of a few hundred MiB and more.
+
 ### Verified devices
 
 - MangoBoost RoCE AI NIC (2 × 200 Gb/s)
