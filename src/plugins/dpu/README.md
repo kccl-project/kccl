@@ -88,9 +88,19 @@ A rank can drive several ports or NICs at once, e.g. both ports of a
 2 × 200 Gb/s NIC (`KCCL_DPU_IB_DEV=mlx5_0,mlx5_1`). Puts are striped
 across them in work-request-sized pieces, and every signal goes out on each
 of them. Up to four devices per rank; every rank must list the same number,
-and the n-th devices of two ranks must reach each other. With two 200 Gb/s
-ports, the host side needs more reduce threads and larger ring pieces
-(`KCCL_HOST_THREADS=8 KCCL_RING_PIECE_BYTES=2097152`).
+and the n-th devices of two ranks must reach each other.
+
+### Host ring tuning
+
+Collectives reduce and copy on the host. The plugin's posted signals let a
+ring step keep several pieces on the wire, so the defaults reach about
+355 Gb/s on two 200 Gb/s ports.
+
+| Environment (KCCL core) | Default |
+|-------------------------|---------|
+| `KCCL_RING_PIECE_BYTES` (ring piece size) | 1048576 |
+| `KCCL_RING_WINDOW` (pieces in flight per ring step) | 8 |
+| `KCCL_HOST_THREADS` (host reduce/copy threads) | 4 |
 
 ### Large buffers
 
