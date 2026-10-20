@@ -433,10 +433,17 @@ static kccl_result_t dpu_signal(kccl_channel_t channel,
                                  int dst_rank,
                                  kccl_semaphore_t sem,
                                  kccl_stream_t stream) {
-    (void)dst_rank; (void)stream;
+    (void)stream;
     if (!sem) return KCCL_ERR_INVALID_ARGUMENT;
     dpu_semaphore_t* s  = (dpu_semaphore_t*)sem;
     dpu_channel_t*   ch = (dpu_channel_t*)channel;
+    /* The sender's rank lives on the channel; without it the signal would
+     * credit the wrong slot and the peer's wait would never complete. */
+    if (!ch) {
+        fprintf(stderr, "[KCCL:dpu] signal to rank %d without a channel; "
+                        "call kccl_comm_setup_p2p_channels() first\n", dst_rank);
+        return KCCL_ERR_NOT_INITIALIZED;
+    }
 
 #ifdef KCCL_HAVE_DPU_SDK
     return DPU_SDK_OK(dpu_sdk_rdma_atomic_fetch_add(ch->rdma_ctx, s->rkey, s->remote_addr, 1ULL));
@@ -444,7 +451,7 @@ static kccl_result_t dpu_signal(kccl_channel_t channel,
     /* Credit our own slot in the receiver's semaphore, so the receiver can
      * tell this signal apart from one sent by a different peer in the same
      * step. */
-    int me = (ch && ch->local_rank >= 0 && ch->local_rank < DPU_SEM_MAX_RANKS)
+    int me = (ch->local_rank >= 0 && ch->local_rank < DPU_SEM_MAX_RANKS)
              ? ch->local_rank : 0;
     atomic_fetch_add_explicit(&s->count[me], 1, memory_order_release);
     return KCCL_SUCCESS;
