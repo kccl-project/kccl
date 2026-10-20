@@ -108,6 +108,9 @@ Back large windows and send buffers with 1 GiB hugetlb pages. With 4 KiB
 pages, address translation in the NIC can limit bandwidth for registered
 buffers of a few hundred MiB and more.
 
+Measured bandwidth and the effect of each setting are in
+[performance.md](performance.md).
+
 ### Verified devices
 
 - MangoBoost RoCE AI NIC (2 × 200 Gb/s)
