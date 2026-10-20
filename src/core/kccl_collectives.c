@@ -110,6 +110,24 @@ static void cpu_local_reduce(void* dst, const void* src,
 #undef REDUCE_LOOP
 }
 
+/* Non-GPU comms reduce through cpu_local_reduce(), which has no FP16/BF16
+ * path.  Reject those types before any peer is signalled. */
+static kccl_result_t check_host_reduce_dtype(const kccl_comm_impl_t* comm,
+                                             kccl_dtype_t dtype)
+{
+    if (comm->device_type == KCCL_DEVICE_GPU) return KCCL_SUCCESS;
+    switch (dtype) {
+        case KCCL_DTYPE_INT8:
+        case KCCL_DTYPE_INT32:
+        case KCCL_DTYPE_INT64:
+        case KCCL_DTYPE_FLOAT32:
+        case KCCL_DTYPE_FLOAT64:
+            return KCCL_SUCCESS;
+        default:
+            return KCCL_ERR_NOT_SUPPORTED;
+    }
+}
+
 /* Macro: PUT local[off..off+sz) → peer_next.recvbuf[off..off+sz)
  * Requires: comm->peer_bufs[send_to] != NULL */
 #define RING_PUT(send_to, local_base, remote_base, off, sz, dtype_)          \
@@ -1260,6 +1278,9 @@ kccl_result_t kccl_allreduce(
         if (sendbuf != recvbuf) memcpy(recvbuf, sendbuf, total);
         return KCCL_SUCCESS;
     }
+
+    kccl_result_t dt_ret = check_host_reduce_dtype(comm, dtype);
+    if (dt_ret != KCCL_SUCCESS) return dt_ret;
 
     /* Algorithm selection:
      *   CPU + small msg + power-of-2 ranks → Recursive Halving-Doubling (latency-optimal)
@@ -2610,6 +2631,14 @@ kccl_result_t kccl_allreduce_hier(
     kccl_comm_impl_t* c0 = C(level_comms[0]);
     if (!c0) return KCCL_ERR_INVALID_ARGUMENT;
 
+    for (int l = 0; l < nlevels; l++) {
+        kccl_comm_impl_t* c = C(level_comms[l]);
+        if (!c) return KCCL_ERR_INVALID_ARGUMENT;
+        if (c->nranks == 1) continue;
+        kccl_result_t dt_ret = check_host_reduce_dtype(c, dtype);
+        if (dt_ret != KCCL_SUCCESS) return dt_ret;
+    }
+
     const size_t elem_size = kccl_dtype_size(dtype);
     const size_t total     = count * elem_size;
     const int    use_dev   = (c0->device_type == KCCL_DEVICE_GPU);
@@ -2869,6 +2898,11 @@ kccl_result_t kccl_allreduce_ring_rs(
     size_t count, kccl_dtype_t dtype, kccl_reduce_op_t op,
     kccl_comm_t comm_h, kccl_stream_t stream, int* my_chunk_out)
 {
+    kccl_comm_impl_t* comm = C(comm_h);
+    if (comm && comm->nranks > 1) {
+        kccl_result_t dt_ret = check_host_reduce_dtype(comm, dtype);
+        if (dt_ret != KCCL_SUCCESS) return dt_ret;
+    }
     return kccl_allreduce_ring_phases(sendbuf, recvbuf, count, dtype, op,
                                       C(comm_h), stream,
                                       RING_PHASE_RS, my_chunk_out);
@@ -2919,6 +2953,9 @@ kccl_result_t kccl_reducescatter(
             memcpy(recvbuf, sendbuf, chunk);
         return KCCL_SUCCESS;
     }
+
+    ret = check_host_reduce_dtype(comm, dtype);
+    if (ret != KCCL_SUCCESS) return ret;
 
     const int send_to   = (rank + 1) % nranks;
     const int recv_from = (rank - 1 + nranks) % nranks;
@@ -3112,6 +3149,9 @@ kccl_result_t kccl_reduce(
         if (sendbuf != recvbuf) memcpy(recvbuf, sendbuf, sz);
         return KCCL_SUCCESS;
     }
+
+    ret = check_host_reduce_dtype(comm, dtype);
+    if (ret != KCCL_SUCCESS) return ret;
 
     if (rank == root) {
         /* Keep root's own data in scratch_ptr (accumulator).
