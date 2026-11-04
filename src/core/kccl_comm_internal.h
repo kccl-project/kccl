@@ -64,9 +64,9 @@ typedef struct kccl_comm_s {
     /* WAIT target, one counter **per source rank**.
      *
      * A single shared counter is not enough: within one collective a rank is
-     * signalled by different peers — kccl_allreduce_ring's pre-barrier uses XOR
-     * peers while its ring steps use the neighbour, and RH changes peer every
-     * round.  The receiver only sees a number, so a signal that should arrive
+     * signalled by different peers — kccl_allreduce_ring's pre-barrier uses
+     * rank - 2^k while its ring steps use the neighbour, and RH changes peer
+     * every round.  The receiver only sees a number, so a signal that should arrive
      * later can satisfy an earlier wait; the rank then reads a buffer the
      * expected peer has not written.  Observed as wrong results below 128 KB
      * and as hangs when collectives are chained. */

@@ -128,6 +128,27 @@ static kccl_result_t check_host_reduce_dtype(const kccl_comm_impl_t* comm,
     }
 }
 
+/* Dissemination barrier: round k signals rank + 2^k and waits for rank - 2^k.
+ * Pairing rank ^ 2^k instead skips the rounds whose partner does not exist,
+ * which lets ranks through early when nranks is not a power of two. */
+static kccl_result_t comm_barrier(kccl_comm_impl_t* comm, kccl_stream_t stream)
+{
+    const int rank = comm->rank, nranks = comm->nranks;
+    for (int k = 1; k < nranks; k <<= 1) {
+        const int to = (rank + k) % nranks, from = (rank - k + nranks) % nranks;
+        if (!comm->semaphores[to] || !comm->semaphores[rank])
+            return KCCL_ERR_NOT_INITIALIZED;
+        kccl_result_t ret = comm->ops->signal(comm->channels[to], to,
+                                              comm->semaphores[to], stream);
+        if (ret != KCCL_SUCCESS) return ret;
+        comm->recv_counters[from]++;
+        ret = comm->ops->wait(comm->channels[from], from, comm->semaphores[rank],
+                              comm->recv_counters[from], KCCL_WAIT_TIMEOUT_US, stream);
+        if (ret != KCCL_SUCCESS) return ret;
+    }
+    return KCCL_SUCCESS;
+}
+
 /* Macro: PUT local[off..off+sz) → peer_next.recvbuf[off..off+sz)
  * Requires: comm->peer_bufs[send_to] != NULL */
 #define RING_PUT(send_to, local_base, remote_base, off, sz, dtype_)          \
@@ -359,24 +380,14 @@ static kccl_result_t kccl_allreduce_ring_phases(
     }
     if (ring_prof_on()) { tl_ring_prof.calls++; tl_ring_prof.bytes = total; }
 
-    /* Pre-barrier (recursive-doubling): ensures every rank has finished
+    /* Pre-barrier: ensures every rank has finished
      * memcpy(work, sendbuf) before any RS PUT can overwrite a peer's recvbuf.
      * Uses release/acquire atomics in signal/wait, so each rank's work copy
      * is visible to its peers once the barrier completes.
      * Without this, a fast rank's RS PUT can race with a slow rank's work init
      * when sendbuf == recvbuf (in-place allreduce). */
-    for (int mask = 1; mask < nranks; mask <<= 1) {
-        int pb = rank ^ mask;
-        if (pb >= nranks || !comm->semaphores[pb]) continue;
-        ret = comm->ops->signal(comm->channels[pb], pb,
-                                comm->semaphores[pb], stream);
-        if (ret != KCCL_SUCCESS) goto cleanup;
-        comm->recv_counters[pb]++;
-        ret = comm->ops->wait(comm->channels[pb], pb,
-                              comm->semaphores[rank],
-                              comm->recv_counters[pb], KCCL_WAIT_TIMEOUT_US, stream);
-        if (ret != KCCL_SUCCESS) goto cleanup;
-    }
+    ret = comm_barrier(comm, stream);
+    if (ret != KCCL_SUCCESS) goto cleanup;
 
     /* peer_next_recvbuf: remote target for our PUTs */
     void* peer_next_recv = comm->peer_bufs[send_to];
@@ -385,8 +396,8 @@ static kccl_result_t kccl_allreduce_ring_phases(
             "[KCCL] allreduce_ring: peer_bufs[%d] not set. "
             "Call kccl_comm_register_peer_buf or kccl_comm_exchange_peer_info first.\n",
             send_to);
-        free(work);
-        return KCCL_ERR_INVALID_ARGUMENT;
+        ret = KCCL_ERR_INVALID_ARGUMENT;
+        goto cleanup;
     }
 
     /* ── Phase 1: ReduceScatter ──────────────────────────────────────────
@@ -406,7 +417,7 @@ static kccl_result_t kccl_allreduce_ring_phases(
         size_t recv_off  = (size_t)recv_chunk * chunk_bytes;
         size_t send_size = _chunk_size(total, chunk_bytes, send_off);
         size_t recv_size = _chunk_size(total, chunk_bytes, recv_off);
-        if (!send_size || !recv_size) continue;
+        /* An empty chunk still signals: the counters count every step. */
 
         /* What we send this step:
          *   in-place      — always the accumulator
@@ -416,7 +427,8 @@ static kccl_result_t kccl_allreduce_ring_phases(
                         : (step == 0 ? (void*)(uintptr_t)sendbuf : recvbuf);
 
         RP_T(t_put);
-        RING_PUT(send_to, send_base, peer_next_recv, send_off, send_size, dtype);
+        if (send_size)
+            RING_PUT(send_to, send_base, peer_next_recv, send_off, send_size, dtype);
         RP_ADD(put, t_put);
 
         /* Signal send_to, wait for recv_from to signal us */
@@ -433,7 +445,7 @@ static kccl_result_t kccl_allreduce_ring_phases(
                                       : (const void*)((const char*)sendbuf + recv_off);
 
         RP_T(t_red);
-        if (use_device_mem) {
+        if (recv_size && use_device_mem) {
             /* Use plugin reduce primitive (dispatches to CUDA kernel for GPU) */
             kccl_buffer_t dst_b = { .ptr = red_dst,
                                     .size = recv_size, .dtype = dtype,
@@ -444,7 +456,7 @@ static kccl_result_t kccl_allreduce_ring_phases(
             ret = comm->ops->reduce(NULL, rank, &dst_b, &src_b,
                                     recv_size / elem_size, dtype, op, stream);
             if (ret != KCCL_SUCCESS) goto cleanup;
-        } else {
+        } else if (recv_size) {
             cpu_local_reduce(red_dst, red_src, recv_size / elem_size, dtype, op);
         }
         RP_ADD(reduce, t_red);
@@ -483,11 +495,11 @@ static kccl_result_t kccl_allreduce_ring_phases(
 
         size_t send_off  = (size_t)send_chunk * chunk_bytes;
         size_t send_size = _chunk_size(total, chunk_bytes, send_off);
-        if (!send_size) continue;
 
         /* PUT our reduced chunk to peer_next's recvbuf slot */
         RP_T(t_put2);
-        RING_PUT(send_to, recvbuf, peer_next_recv, send_off, send_size, dtype);
+        if (send_size)
+            RING_PUT(send_to, recvbuf, peer_next_recv, send_off, send_size, dtype);
         RP_ADD(put, t_put2);
 
         RP_T(t_sync2);
@@ -1475,25 +1487,6 @@ static kccl_result_t level_entry_flush(kccl_comm_impl_t* prev,
     if (prev->ops->device_sync) return prev->ops->device_sync(stream);
     if (prev->ops->stream_sync) return prev->ops->stream_sync(stream);
     return KCCL_SUCCESS;
-}
-
-/* Recursive-doubling barrier across one level's communicator. */
-static kccl_result_t level_barrier(kccl_comm_impl_t* comm, kccl_stream_t stream)
-{
-    const int rank = comm->rank, nranks = comm->nranks;
-    kccl_result_t ret = KCCL_SUCCESS;
-    for (int mask = 1; mask < nranks; mask <<= 1) {
-        int pb = rank ^ mask;
-        if (pb >= nranks || !comm->semaphores[pb]) continue;
-        ret = comm->ops->signal(comm->channels[pb], pb,
-                                comm->semaphores[pb], stream);
-        if (ret != KCCL_SUCCESS) return ret;
-        comm->recv_counters[pb]++;
-        ret = comm->ops->wait(comm->channels[pb], pb, comm->semaphores[rank],
-                              comm->recv_counters[pb], KCCL_WAIT_TIMEOUT_US, stream);
-        if (ret != KCCL_SUCCESS) return ret;
-    }
-    return ret;
 }
 
 /* Ring ReduceScatter restricted to the byte range [base, base+len) of `work`.
@@ -2496,7 +2489,7 @@ static kccl_result_t hier_pipelined(const void* sendbuf, void* recvbuf, void* wo
             lands[s][l] = land;
 
             PROF_TICK(t_bar);
-            ret = level_barrier(cl, stream);
+            ret = comm_barrier(cl, stream);
             PROF_ADD(tl_prof.bar_us[l], t_bar);
             if (ret != KCCL_SUCCESS) return ret;
 
@@ -2548,7 +2541,7 @@ static kccl_result_t hier_pipelined(const void* sendbuf, void* recvbuf, void* wo
         if (ret != KCCL_SUCCESS) return ret;
 
         PROF_TICK(t_bar);
-        ret = level_barrier(cl, stream);
+        ret = comm_barrier(cl, stream);
         PROF_ADD(tl_prof.bar_us[l], t_bar);
         if (ret != KCCL_SUCCESS) return ret;
 
@@ -2737,7 +2730,7 @@ kccl_result_t kccl_allreduce_hier(
          * them.  Level 0 gets the same barrier for in-place (sendbuf==recvbuf)
          * safety, matching kccl_allreduce_ring. */
         PROF_TICK(t_bar);
-        ret = level_barrier(cl, stream);
+        ret = comm_barrier(cl, stream);
         PROF_ADD(tl_prof.bar_us[l], t_bar);
         if (ret != KCCL_SUCCESS) goto done;
 
@@ -2857,7 +2850,7 @@ kccl_result_t kccl_allgather(
      * there every wait on this pairing is off by one.  It surfaced as
      * KCCL_ERR_TIMEOUT at >= 4 MB, where the skew between ranks is large enough
      * to lose the race reliably. */
-    ret = level_barrier(comm, stream);
+    ret = comm_barrier(comm, stream);
     if (ret != KCCL_SUCCESS) return ret;
 
     const int send_to   = (rank + 1) % nranks;
@@ -3084,7 +3077,7 @@ kccl_result_t kccl_broadcast(
     /* Entry barrier: root's PUT lands in a peer's receive buffer, so it must
      * not start until every rank has finished preparing that buffer and has
      * left whatever collective ran before (same reason as kccl_allgather). */
-    ret = level_barrier(comm, stream);
+    ret = comm_barrier(comm, stream);
     if (ret != KCCL_SUCCESS) return ret;
 
     /* The plugin's broadcast hook is a single-transfer primitive; the
@@ -3246,27 +3239,9 @@ kccl_result_t kccl_alltoall(
 kccl_result_t kccl_barrier(kccl_comm_t comm_h, kccl_stream_t stream)
 {
     kccl_comm_impl_t* comm = C(comm_h);
-    const int rank   = comm->rank;
-    const int nranks = comm->nranks;
-    kccl_result_t ret = KCCL_SUCCESS;
+    if (comm->nranks == 1) return KCCL_SUCCESS;
 
-    if (nranks == 1) return KCCL_SUCCESS;
-
-    /* Recursive-doubling barrier: signal + wait only — no data PUT so that
-     * peer_bufs (user data buffers) are never corrupted by barrier traffic. */
-    for (int mask = 1; mask < nranks; mask <<= 1) {
-        int peer = rank ^ mask;
-        if (peer >= nranks || !comm->semaphores[peer]) continue;
-
-        ret = comm->ops->signal(comm->channels[peer], peer,
-                                comm->semaphores[peer], stream);
-        if (ret != KCCL_SUCCESS) return ret;
-
-        comm->recv_counters[peer]++;
-        ret = comm->ops->wait(comm->channels[peer], peer,
-                              comm->semaphores[rank],
-                              comm->recv_counters[peer], KCCL_WAIT_TIMEOUT_US, stream);
-        if (ret != KCCL_SUCCESS) return ret;
-    }
-    return KCCL_SUCCESS;
+    /* Signal + wait only — no data PUT so that peer_bufs (user data
+     * buffers) are never corrupted by barrier traffic. */
+    return comm_barrier(comm, stream);
 }
