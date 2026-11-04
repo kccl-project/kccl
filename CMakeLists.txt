@@ -63,6 +63,7 @@ include_directories(${CMAKE_SOURCE_DIR}/include)
 set(KCCL_CORE_SOURCES
     src/core/kccl_core.c
     src/core/kccl_collectives.c
+    src/core/kccl_host_pool.c
 )
 
 if(KCCL_BUILD_SHARED_LIBS)
