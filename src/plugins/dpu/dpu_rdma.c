@@ -839,6 +839,24 @@ static kccl_result_t create_qp(dr_comm_t* c, int peer) {
     return post_recvs(c, peer, c->rq_depth);
 }
 
+/* Ranks that share a port reach each other through NIC loopback, which the
+ * plugin does not support (see README, Limitations). */
+static void warn_shared_port(const dr_ctx_t* v, int rank, int nranks,
+                             const char* all, size_t rec_size) {
+    int shared = 0;
+    for (int p = 0; p < nranks; p++) {
+        const dr_conn_rec_t* pr = (const dr_conn_rec_t*)(all + (size_t)p * rec_size);
+        if (p == rank || memcmp(pr->gid, v->gid.raw, 16) != 0) continue;
+        if (p < rank) return;    /* the lowest rank on the port reports */
+        shared++;
+    }
+    if (shared)
+        fprintf(stderr, "[KCCL:dpu] rdma: warning: rank %d and %d other rank(s) of "
+                        "this communicator share %s port %d; ranks sharing a port "
+                        "are not supported and collectives may time out\n",
+                rank, shared, v->dev_name, v->port);
+}
+
 kccl_result_t dpu_rdma_comm_open(void* bctx, int nranks, int rank,
                                      kccl_bootstrap_allgather_fn allgather,
                                      void* allgather_ctx, void** bcomm) {
@@ -932,6 +950,7 @@ kccl_result_t dpu_rdma_comm_open(void* bctx, int nranks, int rank,
                        ntohl(pr->qp[nranks + rank]), psn[p]);
         if (r != KCCL_SUCCESS) goto out;
     }
+    warn_shared_port(v, rank, nranks, all, rec_size);
 
     /* No rank may send before every peer's QP has reached RTR. */
     uint32_t token = 0;
