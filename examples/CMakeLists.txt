@@ -200,6 +200,18 @@ if(MPI_FOUND AND TARGET kccl_plugin_dpu)
         kccl
         MPI::MPI_C
     )
+
+    # CPU plugin inside a host, DPU plugin across hosts
+    add_executable(allreduce_hier_cpu_dpu allreduce_hier_cpu_dpu.c)
+    target_include_directories(allreduce_hier_cpu_dpu PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    target_link_libraries(allreduce_hier_cpu_dpu PRIVATE
+        kccl_plugin_dpu
+        kccl
+        MPI::MPI_C
+        rt
+    )
+    # Loaded at run time, not linked: both plugins export kccl_plugin_register.
+    add_dependencies(allreduce_hier_cpu_dpu kccl_plugin_cpu)
 endif()
 
 # ─────────────────────────────────────────────────────────────────────────────

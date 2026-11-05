@@ -111,7 +111,7 @@ at the top of `dpu_rdma.h`.
   each other through NIC loopback, which is not supported and can make a
   collective time out. Give each rank its own port, or keep the ranks of a
   host in another plugin's level of `kccl_allreduce_hier` and use the DPU
-  communicator across hosts only.
+  communicator across hosts only (`examples/allreduce_hier_cpu_dpu.c`).
 - A collective that fails or times out (30 s, e.g. a peer that stopped)
   leaves the communicator unusable; destroy it.
 - RDMA needs a large locked-memory limit (`ulimit -l unlimited`).
