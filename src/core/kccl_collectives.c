@@ -3384,14 +3384,15 @@ kccl_result_t kccl_reduce(
     if (ret != KCCL_SUCCESS) return ret;
 
     if (rank == root) {
-        /* Keep root's own data in scratch_ptr (accumulator).
-         * peer_bufs[root] on each non-root points to root's recvbuf, so
-         * each incoming PUT lands in recvbuf; sequential wait ensures only
-         * one non-root's data is in recvbuf when we accumulate it. */
+        /* Every non-root PUTs into root's recvbuf, so root grants one peer
+         * at a time and accumulates into scratch_ptr before the next. */
         memcpy(comm->scratch_ptr, sendbuf, sz);
 
         for (int src = 0; src < nranks; src++) {
             if (src == root) continue;
+            ret = comm->ops->signal(comm->channels[src], src,
+                                    comm->semaphores[src], stream);
+            if (ret != KCCL_SUCCESS) return ret;
             comm->recv_counters[src]++;
             ret = comm->ops->wait(comm->channels[src], src,
                                   comm->semaphores[rank],
@@ -3406,6 +3407,11 @@ kccl_result_t kccl_reduce(
             fprintf(stderr, "[KCCL] reduce: peer_bufs[root=%d] not set.\n", root);
             return KCCL_ERR_INVALID_ARGUMENT;
         }
+        comm->recv_counters[root]++;
+        ret = comm->ops->wait(comm->channels[root], root,
+                              comm->semaphores[rank],
+                              comm->recv_counters[root], KCCL_WAIT_TIMEOUT_US, stream);
+        if (ret != KCCL_SUCCESS) return ret;
         kccl_buffer_t lb = { .ptr=(void*)sendbuf, .size=sz,
                              .dtype=dtype, .count=count };
         kccl_buffer_t rb = { .ptr=comm->peer_bufs[root], .size=sz,

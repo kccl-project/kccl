@@ -67,6 +67,15 @@ add_test(NAME test_allreduce_nranks COMMAND test_allreduce_nranks)
 set_tests_properties(test_allreduce_nranks PROPERTIES TIMEOUT 120)
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Test: Reduce for 2-5 pthread ranks (CPU), every rank as root
+# ─────────────────────────────────────────────────────────────────────────────
+add_executable(test_reduce_nranks test_reduce_nranks.c)
+target_link_libraries(test_reduce_nranks PRIVATE kccl kccl_plugin_cpu Threads::Threads)
+target_include_directories(test_reduce_nranks PRIVATE ${CMAKE_SOURCE_DIR}/include)
+add_test(NAME test_reduce_nranks COMMAND test_reduce_nranks)
+set_tests_properties(test_reduce_nranks PROPERTIES TIMEOUT 120)
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Benchmark: INTER-NODE primitive dispatch overhead (raw ibverbs vs. ops->*)
 # Produces the IB HDR / inter-node plugin-abstraction-overhead data.
 # Requires the IB RDMA plugin (libibverbs + CUDA) and MPI. Run with 2 ranks

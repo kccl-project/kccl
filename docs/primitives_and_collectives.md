@@ -673,6 +673,8 @@ broadcast : (플러그인이 지원하는 경우) 하드웨어 최적화 broadca
 
 ```
 비-root rank:
+  recv_counters[root]++
+  wait(root, recv_counters[root])  (root의 차례 허락 대기)
   put: sendbuf → root.peer_bufs[root]
        (root의 recvbuf에 직접 PUT)
   signal(root)
@@ -681,8 +683,9 @@ root rank:
   scratch_ptr = sendbuf 복사본  (root 자신의 데이터 보관)
 
   for each src in 0..N-1 (src != root):
-    recv_counter++
-    wait(src, recv_counter)  (각 비-root의 PUT 완료 대기)
+    signal(src)  (src에게 차례 허락)
+    recv_counters[src]++
+    wait(src, recv_counters[src])  (src의 PUT 완료 대기)
     reduce: scratch_ptr op= recvbuf  (수신된 데이터 누적)
 
   recvbuf = scratch_ptr  (최종 결과 반환)
@@ -691,15 +694,14 @@ root rank:
 **사용 프리미티브 요약**:
 ```
 put    : 비-root → root로 데이터 전달
-signal : 비-root가 전송 완료 알림
-wait   : root가 각 비-root의 전송 완료를 순차 대기
+signal : root가 비-root에게 차례 허락, 비-root가 전송 완료 알림
+wait   : 비-root가 차례를 대기, root가 각 비-root의 전송 완료를 순차 대기
 reduce : root가 수신 데이터를 scratch_ptr에 누적 (cpu_local_reduce)
 ```
 
-> **성능 특성**: 비-root들이 동시에 root에 PUT하고 signal하지만,
-> root는 wait를 순차적으로 수행합니다.
-> 동시 도착한 여러 신호가 accumulate되더라도 recv_counter 단조 증가 덕분에
-> 올바르게 처리됩니다.
+> **성능 특성**: 모든 비-root가 root의 같은 recvbuf에 PUT하므로, root가
+> 한 번에 한 rank에게만 차례를 주고 누적한 뒤 다음 rank로 넘어갑니다.
+> 전송이 순차적이라 rank 수에 비례해 느려집니다.
 
 ---
 

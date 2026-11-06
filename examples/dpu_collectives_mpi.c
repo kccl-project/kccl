@@ -126,15 +126,13 @@ int main(int argc, char** argv) {
             for (size_t i = 0; i < cnt && ok; i++) ok = win[(size_t)s * cnt + i] == (float)(s * 100 + g_rank);
         fails += !report("alltoall", bytes, ok);
 
-        /* Reduce to rank 0 (two ranks only; see the plugin README) */
-        if (n == 2) {
-            for (size_t i = 0; i < cnt; i++) send[i] = (float)(g_rank + 1);
-            CHECK(kccl_reduce(send, win, cnt, KCCL_DTYPE_FLOAT32, KCCL_REDUCE_SUM, 0, comm, NULL));
-            ok = 1;
-            if (g_rank == 0)
-                for (size_t i = 0; i < cnt && ok; i++) ok = win[i] == 3.f;
-            fails += !report("reduce", bytes, ok);
-        }
+        /* Reduce to rank 0 */
+        for (size_t i = 0; i < cnt; i++) send[i] = (float)(g_rank + 1);
+        CHECK(kccl_reduce(send, win, cnt, KCCL_DTYPE_FLOAT32, KCCL_REDUCE_SUM, 0, comm, NULL));
+        ok = 1;
+        if (g_rank == 0)
+            for (size_t i = 0; i < cnt && ok; i++) ok = win[i] == (float)(n * (n + 1) / 2);
+        fails += !report("reduce", bytes, ok);
 
         CHECK(kccl_barrier(comm, NULL));
     }

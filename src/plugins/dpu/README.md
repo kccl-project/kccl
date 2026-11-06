@@ -151,7 +151,6 @@ at the top of `dpu_rdma.h`.
 - Host memory only: KCCL core reduces and copies on the host for non-GPU
   devices, so device memory and in-device reduction are not used by
   collectives.
-- `kccl_reduce` is correct for two ranks only (core algorithm).
 - One QP per peer on each device.
 - One rank per NIC port in a communicator. Ranks that share a port reach
   each other through NIC loopback, which is not supported and can make a
