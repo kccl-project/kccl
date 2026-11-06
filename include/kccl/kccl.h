@@ -568,7 +568,10 @@ kccl_result_t kccl_comm_setup_p2p_channels(kccl_comm_t comm);
  * Composed purely from put/signal/wait/reduce — no hardware-specific code.
  *
  * @param workbuf  Optional accumulator, @p count elements.  Pass NULL to use
- *                 level 0's internal scratch.  An explicit buffer is required
+ *                 internal scratch: level 0's on a GPU hierarchy, otherwise
+ *                 that of the last level whose scratch holds @p count
+ *                 elements, or a buffer allocated per call if none does.
+ *                 On a GPU hierarchy an explicit buffer is required
  *                 when an inter-node level is present: the accumulator is the
  *                 *source* of that level's RDMA writes, so it must be memory the
  *                 transport has registered (ib_ops->mem_register), which the

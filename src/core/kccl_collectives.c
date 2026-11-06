@@ -1736,6 +1736,50 @@ static kccl_result_t ring_rs_range(kccl_comm_impl_t* comm,
         return KCCL_ERR_INVALID_ARGUMENT;
     }
 
+    /* With posted signals, run the flat ring's piece schedule instead.  Puts
+     * posted so far read `work` until the flush at cleanup. */
+    const int posted = comm->device_type != KCCL_DEVICE_GPU && comm->ext;
+    if (posted) {
+        size_t pc = ring_piece_bytes() / elem_size * elem_size;
+        if (pc == 0 || pc > chunk_bytes) pc = chunk_bytes;
+        const int npc = pc ? (int)((chunk_bytes + pc - 1) / pc) : 1;
+        for (int step = 0; step < nranks - 1; step++) {
+            int sc = ((rank - step)     % nranks + nranks) % nranks;
+            int rc = ((rank - step - 1) % nranks + nranks) % nranks;
+            size_t so = base + (size_t)sc * chunk_bytes;
+            size_t ro = base + (size_t)rc * chunk_bytes;
+            size_t ss = _chunk_size(end, chunk_bytes, so);
+            size_t rr = _chunk_size(end, chunk_bytes, ro);
+            int next = 0;
+            for (int j = 0; j < npc; j++) {
+                for (; next < npc && next < j + ring_window(); next++) {
+                    const size_t plen = piece_len(ss, pc, next);
+                    if (plen)
+                        RING_PUT(send_to, work, peer_recv, so + (size_t)next * pc,
+                                 plen, dtype);
+                    ret = comm->ext->signal_post(comm->channels[send_to], send_to,
+                                                 comm->semaphores[send_to], stream);
+                    if (ret != KCCL_SUCCESS) goto cleanup;
+                }
+                comm->recv_counters[recv_from]++;
+                ret = comm->ops->wait(comm->channels[recv_from], recv_from,
+                                      comm->semaphores[rank],
+                                      comm->recv_counters[recv_from],
+                                      KCCL_WAIT_TIMEOUT_US, stream);
+                if (ret != KCCL_SUCCESS) goto cleanup;
+                const size_t poff = ro + (size_t)j * pc;
+                const size_t rlen = piece_len(rr, pc, j);
+                if (rlen)
+                    host_reduce(comm, (char*)work + poff, (char*)recvbuf + poff,
+                                rlen / elem_size, dtype, op);
+            }
+        }
+        int mc  = (rank + 1) % nranks;
+        *my_off = base + (size_t)mc * chunk_bytes;
+        *my_len = _chunk_size(end, chunk_bytes, *my_off);
+        goto cleanup;
+    }
+
     /* Pipeline depth.
      *
      * Un-pipelined, a ring step is: send the whole chunk, wait for the whole
@@ -1830,6 +1874,10 @@ static kccl_result_t ring_rs_range(kccl_comm_impl_t* comm,
     }
 
 cleanup:
+    if (posted) {
+        kccl_result_t fr = comm->ext->flush(comm->channels[send_to], send_to);
+        if (ret == KCCL_SUCCESS) ret = fr;
+    }
     return ret;
 }
 
@@ -1860,16 +1908,32 @@ static kccl_result_t ring_ag_range(kccl_comm_impl_t* comm, void* recvbuf,
         return KCCL_ERR_INVALID_ARGUMENT;
     }
 
+    const int posted = comm->device_type != KCCL_DEVICE_GPU && comm->ext;
     for (int step = 0; step < nranks - 1; step++) {
         int sc = ((rank + 1 - step) % nranks + nranks) % nranks;
         size_t so = base + (size_t)sc * chunk_bytes;
         size_t ss = _chunk_size(end, chunk_bytes, so);
 
         if (ss) RING_PUT(send_to, recvbuf, peer_recv, so, ss, dtype);
-        RING_SYNC(send_to, recv_from);
+        if (posted) {
+            ret = comm->ext->signal_post(comm->channels[send_to], send_to,
+                                         comm->semaphores[send_to], stream);
+            if (ret != KCCL_SUCCESS) goto cleanup;
+            comm->recv_counters[recv_from]++;
+            ret = comm->ops->wait(comm->channels[recv_from], recv_from,
+                                  comm->semaphores[rank], comm->recv_counters[recv_from],
+                                  KCCL_WAIT_TIMEOUT_US, stream);
+            if (ret != KCCL_SUCCESS) goto cleanup;
+        } else {
+            RING_SYNC(send_to, recv_from);
+        }
     }
 
 cleanup:
+    if (posted) {
+        kccl_result_t fr = comm->ext->flush(comm->channels[send_to], send_to);
+        if (ret == KCCL_SUCCESS) ret = fr;
+    }
     return ret;
 }
 
@@ -2781,7 +2845,7 @@ static kccl_result_t hier_pipelined(const void* sendbuf, void* recvbuf, void* wo
         if (use_dev)
             ret = c0->ops->mem_copy((char*)recvbuf + off[s], (char*)work + off[s], len[s]);
         else
-            memcpy((char*)recvbuf + off[s], (char*)work + off[s], len[s]);
+            host_copy(c0, (char*)recvbuf + off[s], (char*)work + off[s], len[s]);
         PROF_ADD(tl_prof.seed_us, t_seed);
         if (ret != KCCL_SUCCESS) return ret;
     }
@@ -2898,12 +2962,24 @@ kccl_result_t kccl_allreduce_hier(
             if (ret != KCCL_SUCCESS) goto done;
         }
     } else {
+        /* The last level's scratch is registered with the transport that
+         * puts from `work` across the slowest link. */
+        for (int l = nlevels - 1; !work && l >= 0; l--) {
+            kccl_comm_impl_t* c = C(level_comms[l]);
+            if (c->device_type != KCCL_DEVICE_GPU && c->scratch_ptr &&
+                total <= c->scratch_size)
+                work = c->scratch_ptr;
+        }
         if (!work) {
             work = malloc(total);
             if (!work) return KCCL_ERR_OUT_OF_MEMORY;
             work_malloced = 1;
         }
-        if (!zc) memcpy(work, sendbuf, total);
+        if (!zc) {
+            PROF_TICK(t_cp);
+            host_copy(c0, work, sendbuf, total);
+            PROF_ADD(tl_prof.copy_us, t_cp);
+        }
     }
     tl_prof.calls++;
 
@@ -2981,7 +3057,7 @@ kccl_result_t kccl_allreduce_hier(
         if (use_dev)
             ret = c0->ops->mem_copy((char*)recvbuf + off, (char*)work + off, len);
         else
-            memcpy((char*)recvbuf + off, (char*)work + off, len);
+            host_copy(c0, (char*)recvbuf + off, (char*)work + off, len);
         PROF_ADD(tl_prof.seed_us, t_seed);
         if (ret != KCCL_SUCCESS) goto done;
     }
