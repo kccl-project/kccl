@@ -58,12 +58,16 @@ when a rank cannot run there; crossing sockets costs bandwidth.
 
 | `kccl_dpu_init` option | Environment | Default |
 |------------------------|-------------|---------|
-| `dev=<name>[:<port>]` | `KCCL_DPU_IB_DEV` | first device with an active RoCE port |
+| `dev=<name>[:<port>][+<name>...]` | `KCCL_DPU_IB_DEV` (`,` or `+` between devices) | first device with an active RoCE port |
 | `gid=<n>` | `KCCL_DPU_GID_INDEX` | first RoCE v2 IPv4 GID |
 | | `KCCL_DPU_TC`, `KCCL_DPU_SL` | 0 |
-| | `KCCL_DPU_IB_TIMEOUT` | 16 |
+| | `KCCL_DPU_IB_TIMEOUT` (local ACK timeout exponent) | 16 |
+| | `KCCL_DPU_IB_RETRY_CNT` | 7 |
+| | `KCCL_DPU_RECV_DEPTH` (receive WRs posted per peer) | 512 |
 | | `KCCL_DPU_SEND_TIMEOUT_MS` | 20000 |
 | | `KCCL_DPU_WR_BYTES` (largest RDMA write per work request) | 262144 |
+
+`kccl_dpu_init(NULL)` reads its options from `KCCL_DPU_OPTS`.
 
 `KCCL_DPU_IB_TIMEOUT` is the local ACK timeout exponent (4.096 us x 2^n,
 about 268 ms at 16); a lost packet can cost one such timeout. Keep the
@@ -77,6 +81,22 @@ vendor-specific code. Every device takes the same data path: signals are
 `RDMA_WRITE_WITH_IMM`, because not every RoCE NIC supports atomics.
 Signals and fences write one byte rather than zero bytes, because some NICs
 can stall a QP that retransmits a zero-length write after a lost packet.
+
+### Several ports per rank
+
+A rank can drive several ports or NICs at once, e.g. both ports of a
+2 × 200 Gb/s NIC (`KCCL_DPU_IB_DEV=mlx5_0,mlx5_1`). Puts are striped
+across them in work-request-sized pieces, and every signal goes out on each
+of them. Up to four devices per rank; every rank must list the same number,
+and the n-th devices of two ranks must reach each other. With two 200 Gb/s
+ports, the host side needs more reduce threads and larger ring pieces
+(`KCCL_HOST_THREADS=8 KCCL_RING_PIECE_BYTES=2097152`).
+
+### Large buffers
+
+Back large windows and send buffers with 1 GiB hugetlb pages. With 4 KiB
+pages, address translation in the NIC can limit bandwidth for registered
+buffers of a few hundred MiB and more.
 
 ### Verified devices
 
@@ -111,8 +131,7 @@ at the top of `dpu_rdma.h`.
   devices, so device memory and in-device reduction are not used by
   collectives.
 - `kccl_reduce` is correct for two ranks only (core algorithm).
-- One port and one QP per peer; the second port of a dual-port NIC is not
-  used (no multi-rail).
+- One QP per peer on each device.
 - One rank per NIC port in a communicator. Ranks that share a port reach
   each other through NIC loopback, which is not supported and can make a
   collective time out. Give each rank its own port, or keep the ranks of a

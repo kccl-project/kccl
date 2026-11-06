@@ -536,6 +536,7 @@ static kccl_result_t net_wait(dpu_comm_ctx_t* x, int src,
             if (el_ns > 0 && (uint64_t)(el_ns / 1000LL) >= timeout_us) {
                 fprintf(stderr, "[KCCL:dpu] wait timeout: src=%d expected=%llu got=%llu\n",
                         src, (unsigned long long)expected, (unsigned long long)cur);
+                dpu_rdma_dump(x->rcomm, src);
                 return KCCL_ERR_TIMEOUT;
             }
         }
