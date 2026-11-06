@@ -330,6 +330,21 @@ static size_t ring_piece_bytes(void) {
     return (size_t)v;
 }
 
+/* Pieces a host ring step keeps posted ahead of the one it reduces, on a
+ * plugin with signal_post().  KCCL_RING_WINDOW overrides it. */
+#define KCCL_RING_WINDOW_DEFAULT 8
+
+static int ring_window(void) {
+    static _Atomic int cached = -1;
+    int w = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (w < 0) {
+        const char* e = getenv("KCCL_RING_WINDOW");
+        w = (e && *e && atoi(e) > 0) ? atoi(e) : KCCL_RING_WINDOW_DEFAULT;
+        atomic_store_explicit(&cached, w, memory_order_relaxed);
+    }
+    return w;
+}
+
 /* Length of piece j of a size-byte chunk cut into pieces of piece bytes. */
 static inline size_t piece_len(size_t size, size_t piece, int j) {
     const size_t off = (size_t)j * piece;
@@ -388,6 +403,7 @@ static kccl_result_t kccl_allreduce_ring_phases(
     const int recv_from = (rank - 1 + nranks) % nranks;
 
     kccl_result_t ret = KCCL_SUCCESS;
+    int posted = 0;      /* set below; read at cleanup */
 
     /* Accumulator.  Both paths reuse comm->scratch_ptr, which the plugin
      * allocated once at comm_create, and fall back to a dynamic allocation only
@@ -508,6 +524,10 @@ static kccl_result_t kccl_allreduce_ring_phases(
     if (piece == 0 || piece > chunk_bytes) piece = chunk_bytes;
     const int npieces = use_device_mem || piece == 0
                       ? 1 : (int)((chunk_bytes + piece - 1) / piece);
+    /* Posted signals keep several pieces on the wire.  Puts posted so far
+     * read their sources until the flush before returning. */
+    posted = !use_device_mem && nranks > 1 && comm->ext;
+    int ag_started = 0;
 
     for (int step = 0; do_rs && step < nranks - 1; step++) {
         int send_chunk = ((rank - step) % nranks + nranks) % nranks;
@@ -526,6 +546,47 @@ static kccl_result_t kccl_allreduce_ring_phases(
         void* send_base = accum_in_work ? work
                         : (step == 0 ? (void*)(uintptr_t)sendbuf : recvbuf);
         const char* operand = inplace ? (const char*)work : (const char*)sendbuf;
+
+        if (posted) {
+            /* Keep `window` pieces posted ahead of the one being reduced.  On
+             * the last step a reduced piece of our own chunk is final, so it
+             * goes out at once as all-gather data; the all-gather signal
+             * follows every reduce-scatter one, keeping the counts in order. */
+            const int fuse = do_ag && step == nranks - 2;
+            int next = 0;
+            for (int j = 0; j < npieces; j++) {
+                for (; next < npieces && next < j + ring_window(); next++) {
+                    const size_t plen = piece_len(send_size, piece, next);
+                    RP_T(t_put);
+                    if (plen)
+                        RING_PUT(send_to, send_base, peer_next_recv,
+                                 send_off + (size_t)next * piece, plen, dtype);
+                    RP_ADD(put, t_put);
+                    ret = comm->ext->signal_post(comm->channels[send_to], send_to,
+                                                 comm->semaphores[send_to], stream);
+                    if (ret != KCCL_SUCCESS) goto cleanup;
+                }
+                RP_T(t_sync);
+                comm->recv_counters[recv_from]++;
+                ret = comm->ops->wait(comm->channels[recv_from], recv_from,
+                                      comm->semaphores[rank],
+                                      comm->recv_counters[recv_from],
+                                      KCCL_WAIT_TIMEOUT_US, stream);
+                RP_ADD(sync, t_sync);
+                if (ret != KCCL_SUCCESS) goto cleanup;
+                const size_t poff = (size_t)j * piece;
+                const size_t rlen = piece_len(recv_size, piece, j);
+                RP_T(t_red);
+                if (rlen)
+                    host_reduce(comm, (char*)recvbuf + recv_off + poff,
+                                operand + recv_off + poff, rlen / elem_size, dtype, op);
+                RP_ADD(reduce, t_red);
+                if (fuse && rlen)
+                    RING_PUT(send_to, recvbuf, peer_next_recv, recv_off + poff, rlen, dtype);
+            }
+            ag_started = fuse;
+            continue;
+        }
 
         if (!use_device_mem) {
             /* recvbuf[recv_chunk] += operand[recv_chunk], piece by piece:
@@ -633,13 +694,30 @@ static kccl_result_t kccl_allreduce_ring_phases(
 
         /* PUT our reduced chunk to peer_next's recvbuf slot */
         RP_T(t_put2);
-        if (send_size)
+        if (send_size && !(step == 0 && ag_started))
             RING_PUT(send_to, recvbuf, peer_next_recv, send_off, send_size, dtype);
         RP_ADD(put, t_put2);
 
         RP_T(t_sync2);
-        RING_SYNC(send_to, recv_from);
+        if (posted) {
+            ret = comm->ext->signal_post(comm->channels[send_to], send_to,
+                                         comm->semaphores[send_to], stream);
+            if (ret != KCCL_SUCCESS) goto cleanup;
+            comm->recv_counters[recv_from]++;
+            ret = comm->ops->wait(comm->channels[recv_from], recv_from,
+                                  comm->semaphores[rank], comm->recv_counters[recv_from],
+                                  KCCL_WAIT_TIMEOUT_US, stream);
+            if (ret != KCCL_SUCCESS) goto cleanup;
+        } else {
+            RING_SYNC(send_to, recv_from);
+        }
         RP_ADD(sync, t_sync2);
+    }
+
+    /* Our puts may still be reading recvbuf, which AVG rescales below. */
+    if (posted) {
+        ret = comm->ext->flush(comm->channels[send_to], send_to);
+        if (ret != KCCL_SUCCESS) goto cleanup;
     }
 
     /* A stream-ordered plugin has so far only *enqueued* the collective.
@@ -677,6 +755,9 @@ static kccl_result_t kccl_allreduce_ring_phases(
     }
 
 cleanup:
+    /* On an error nothing may still read our buffers after we return. */
+    if (ret != KCCL_SUCCESS && posted)
+        comm->ext->flush(comm->channels[send_to], send_to);
     /* Free only what this call allocated.  work == comm->scratch_ptr in the
      * common case and must survive. */
     if (work_mem)          comm->ops->mem_free(work_mem);

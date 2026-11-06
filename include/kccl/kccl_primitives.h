@@ -360,6 +360,31 @@ typedef struct kccl_plugin_ops_s {
 } kccl_plugin_ops_t;
 
 /* =========================================================================
+ * Optional extensions, found by symbol rather than in the ops table
+ *
+ * A plugin built before an extension existed has a shorter ops table, so new
+ * hooks cannot be appended to it.  A plugin that has extensions exports
+ * KCCL_PLUGIN_EXT_SYMBOL from the library that holds its ops table; `size`
+ * says how much of the struct it filled.
+ * ========================================================================= */
+typedef struct kccl_plugin_ext_s {
+    size_t size;   /* sizeof(kccl_plugin_ext_t) the plugin was built with */
+
+    /* signal_post() orders like signal() — the peer sees it only after every
+     * earlier put to dst_rank has landed — but returns once it is issued.
+     * The sources of those puts stay in use until flush() on the same
+     * channel returns.  A host-blocking signal() empties the transport's
+     * queue on every call; posting lets a collective keep several pieces on
+     * the wire.  Both or neither. */
+    kccl_result_t (*signal_post)(kccl_channel_t channel, int dst_rank,
+                                 kccl_semaphore_t sem, kccl_stream_t stream);
+    kccl_result_t (*flush)(kccl_channel_t channel, int dst_rank);
+} kccl_plugin_ext_t;
+
+typedef const kccl_plugin_ext_t* (*kccl_plugin_ext_fn)(void);
+#define KCCL_PLUGIN_EXT_SYMBOL "kccl_plugin_ext"
+
+/* =========================================================================
  * Framework queries available to plugins (L2 → L1 direction)
  *
  * These are *capability lookups*, not data-movement primitives — the eight

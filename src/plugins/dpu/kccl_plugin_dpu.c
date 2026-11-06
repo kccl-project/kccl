@@ -585,11 +585,8 @@ static kccl_result_t dpu_get(kccl_channel_t channel,
     return KCCL_SUCCESS;
 }
 
-static kccl_result_t dpu_signal(kccl_channel_t channel,
-                                 int dst_rank,
-                                 kccl_semaphore_t sem,
-                                 kccl_stream_t stream) {
-    (void)stream;
+static kccl_result_t signal_impl(kccl_channel_t channel, int dst_rank,
+                                 kccl_semaphore_t sem, int post_only) {
     if (!sem) return KCCL_ERR_INVALID_ARGUMENT;
     dpu_semaphore_t* s  = (dpu_semaphore_t*)sem;
     dpu_channel_t*   ch = (dpu_channel_t*)channel;
@@ -601,7 +598,9 @@ static kccl_result_t dpu_signal(kccl_channel_t channel,
         return KCCL_ERR_NOT_INITIALIZED;
     }
     /* sem is the peer's handle, opaque once bootstrapped across processes. */
-    if (net_ctx(ch->ctx)) return dpu_rdma_signal(ch->ctx->rcomm, dst_rank);
+    if (net_ctx(ch->ctx))
+        return post_only ? dpu_rdma_signal_post(ch->ctx->rcomm, dst_rank)
+                         : dpu_rdma_signal(ch->ctx->rcomm, dst_rank);
 
     /* Credit our own slot in the receiver's semaphore, so the receiver can
      * tell this signal apart from one sent by a different peer in the same
@@ -610,6 +609,23 @@ static kccl_result_t dpu_signal(kccl_channel_t channel,
              ? ch->local_rank : 0;
     atomic_fetch_add_explicit(&s->count[me], 1, memory_order_release);
     return KCCL_SUCCESS;
+}
+
+static kccl_result_t dpu_signal(kccl_channel_t channel, int dst_rank,
+                                kccl_semaphore_t sem, kccl_stream_t stream) {
+    (void)stream;
+    return signal_impl(channel, dst_rank, sem, 0);
+}
+
+static kccl_result_t dpu_signal_post(kccl_channel_t channel, int dst_rank,
+                                     kccl_semaphore_t sem, kccl_stream_t stream) {
+    (void)stream;
+    return signal_impl(channel, dst_rank, sem, 1);
+}
+
+static kccl_result_t dpu_flush(kccl_channel_t channel, int dst_rank) {
+    dpu_comm_ctx_t* x = net_ctx(channel ? ((dpu_channel_t*)channel)->ctx : NULL);
+    return x ? dpu_rdma_flush(x->rcomm, dst_rank) : KCCL_SUCCESS;
 }
 
 static kccl_result_t dpu_wait(kccl_channel_t channel,
@@ -790,6 +806,16 @@ static kccl_plugin_ops_t dpu_plugin_ops = {
     .sem_get_value = dpu_sem_get_value,
 };
 
+static const kccl_plugin_ext_t dpu_plugin_ext = {
+    .size        = sizeof(kccl_plugin_ext_t),
+    .signal_post = dpu_signal_post,
+    .flush       = dpu_flush,
+};
+
 kccl_plugin_ops_t* kccl_plugin_register(void) {
     return &dpu_plugin_ops;
+}
+
+const kccl_plugin_ext_t* kccl_plugin_ext(void) {
+    return &dpu_plugin_ext;
 }
