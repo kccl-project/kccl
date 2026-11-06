@@ -17,6 +17,7 @@
  *   KCCL_DPU_IB_RETRY_CNT             transport retries (7)
  *   KCCL_DPU_RECV_DEPTH               receive WRs posted per peer (512)
  *   KCCL_DPU_SEND_TIMEOUT_MS          give up on a completion after (20000)
+ *   KCCL_DPU_WR_BYTES                 largest RDMA write per WR (262144)
  *
  * signal() is an RDMA_WRITE_WITH_IMM carrying the sender's rank on the same
  * QP as the data, so its arrival at the peer implies the earlier writes have
@@ -32,6 +33,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -266,6 +268,51 @@ static kccl_result_t select_port_and_gid(dr_ctx_t* v, int gid_index) {
     return KCCL_SUCCESS;
 }
 
+/* Parse a sysfs cpulist ("0-3,8,10-11") into set. */
+static int read_cpulist(const char* path, cpu_set_t* set) {
+    FILE* f = fopen(path, "r");
+    if (!f) return 0;
+    char buf[4096];
+    const int ok = fgets(buf, sizeof(buf), f) != NULL;
+    fclose(f);
+    if (!ok) return 0;
+    CPU_ZERO(set);
+    for (char* p = buf; *p && *p != '\n'; ) {
+        char* end;
+        long lo = strtol(p, &end, 10), hi = lo;
+        if (end == p) return 0;
+        if (*end == '-') hi = strtol(end + 1, &end, 10);
+        for (long c = lo; c <= hi && c < CPU_SETSIZE; c++) CPU_SET((int)c, set);
+        p = *end == ',' ? end + 1 : end;
+    }
+    return 1;
+}
+
+/* Warn when this thread may not run on the device's NUMA node: every
+ * transfer would then cross the inter-socket link. */
+static void check_numa(const dr_ctx_t* v) {
+    char path[256];
+    snprintf(path, sizeof(path), "/sys/class/infiniband/%s/device/numa_node",
+             v->dev_name);
+    FILE* f = fopen(path, "r");
+    int node = -1;
+    if (f) {
+        if (fscanf(f, "%d", &node) != 1) node = -1;
+        fclose(f);
+    }
+    cpu_set_t near, allowed;
+    snprintf(path, sizeof(path), "/sys/devices/system/node/node%d/cpulist", node);
+    if (node < 0 || !read_cpulist(path, &near) ||
+        sched_getaffinity(0, sizeof(allowed), &allowed))
+        return;
+    CPU_AND(&near, &near, &allowed);
+    if (CPU_COUNT(&near) == 0)
+        fprintf(stderr, "[KCCL:dpu] rdma: %s is on NUMA node %d, but this process "
+                        "may not run there; bind it to that node (e.g. numactl "
+                        "--cpunodebind=%d --membind=%d)\n",
+                v->dev_name, node, node, node);
+}
+
 kccl_result_t dpu_rdma_open(const char* options, void** bctx) {
     char name[IBV_SYSFS_NAME_MAX] = "";
     int  port = -1, gid_index = -1;
@@ -307,6 +354,7 @@ kccl_result_t dpu_rdma_open(const char* options, void** bctx) {
     inet_ntop(AF_INET6, v->gid.raw, gid_str, sizeof(gid_str));
     fprintf(stderr, "[KCCL:dpu] rdma: %s port %d gid[%d]=%s mtu=%d\n",
             v->dev_name, v->port, v->gid_index, gid_str, 128 << v->active_mtu);
+    check_numa(v);
     *bctx = v;
     return KCCL_SUCCESS;
 }
@@ -379,6 +427,7 @@ static int dr_lkey(dr_ctx_t* v, const void* ptr, size_t len, uint32_t* lkey) {
 #define DR_SQ_DEPTH      256
 #define DR_SIGNAL_EVERY  64           /* retire unsignaled WRs this often */
 #define DR_MAX_WR_BYTES  (1u << 30)
+#define DR_PUT_WR_BYTES  (256u << 10)
 #define DR_REC_VERSION   2u
 
 enum { WR_RECV = 0, WR_PUT, WR_SIGNAL, WR_GET, WR_FENCE };
@@ -409,6 +458,7 @@ typedef struct dr_comm {
     struct ibv_mr*  sig_mr;
     dr_window_t*    sig_win;     /* [nranks] the peers' sig_buf */
     int             rq_depth;
+    uint32_t        wr_bytes;
     uint64_t        timeout_ns;
     kccl_result_t   error;       /* sticky: the QPs are unusable after a failure */
     int             async_error; /* atomic: set from another thread's event drain */
@@ -641,8 +691,7 @@ kccl_result_t dpu_rdma_put(void* bcomm, int peer, const void* src,
         return KCCL_ERR_INVALID_ARGUMENT;
 
     for (size_t off = 0; off < size; ) {
-        const uint32_t len = (uint32_t)(size - off < DR_MAX_WR_BYTES
-                                        ? size - off : DR_MAX_WR_BYTES);
+        const uint32_t len = (uint32_t)(size - off < c->wr_bytes ? size - off : c->wr_bytes);
         struct ibv_sge sge = { .addr = (uint64_t)(uintptr_t)src + off,
                                .length = len, .lkey = lkey };
         const int signaled = ++c->unsignaled[peer] >= DR_SIGNAL_EVERY;
@@ -876,6 +925,9 @@ kccl_result_t dpu_rdma_comm_open(void* bctx, int nranks, int rank,
     c->sig_win    = calloc((size_t)nranks, sizeof(*c->sig_win));
     c->sig_buf    = calloc(1, 64);
     c->timeout_ns = (uint64_t)env_uint("KCCL_DPU_SEND_TIMEOUT_MS", 20000) * 1000000ull;
+    /* Large WRs halve bidirectional throughput on some NICs. */
+    c->wr_bytes   = (uint32_t)env_uint("KCCL_DPU_WR_BYTES", DR_PUT_WR_BYTES);
+    if (c->wr_bytes == 0 || c->wr_bytes > DR_MAX_WR_BYTES) c->wr_bytes = DR_PUT_WR_BYTES;
 
     const size_t rec_size = sizeof(dr_conn_rec_t) + 2 * sizeof(uint32_t) * (size_t)nranks;
     dr_conn_rec_t* mine = calloc(1, rec_size);
