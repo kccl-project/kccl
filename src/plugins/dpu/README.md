@@ -104,9 +104,17 @@ ring step keep several pieces on the wire, so the defaults reach about
 
 ### Large buffers
 
-Back large windows and send buffers with 1 GiB hugetlb pages. With 4 KiB
-pages, address translation in the NIC can limit bandwidth for registered
-buffers of a few hundred MiB and more.
+Back large windows and send buffers with hugetlb pages, 2 MiB or 1 GiB
+(`mmap` with `MAP_HUGETLB`). With 4 KiB pages, address translation in the
+NIC can limit bandwidth for registered buffers of a few hundred MiB and
+more.
+
+With 4 KiB pages, start the window on a page boundary (`aligned_alloc`,
+`posix_memalign` or `mmap`, not `malloc`/`calloc`). On some NICs a window
+that starts mid-page runs far slower when packets are lost, as on a fabric
+without congestion control; enable ECN-based congestion control (DCQCN) on
+the NICs and switches. The plugin warns once when it registers such a
+buffer of 16 MiB or more.
 
 Measured bandwidth and the effect of each setting are in
 [performance.md](performance.md).

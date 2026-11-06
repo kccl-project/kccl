@@ -72,7 +72,7 @@ size at most half of `KCCL_RING_PIECE_BYTES`.
 With 4 KiB pages, NIC address translation can limit large registered
 buffers: from 256 MiB up, AllReduce may fall below half of the figures
 above. Backing the window and send buffers with 1 GiB hugetlb pages keeps
-350 Gb/s up to 1 GiB.
+350 Gb/s up to 1 GiB; 2 MiB hugetlb pages work as well.
 
 ### NUMA
 
