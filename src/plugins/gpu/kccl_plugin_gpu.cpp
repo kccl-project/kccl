@@ -1022,8 +1022,6 @@ static kccl_result_t gpu_sem_open_ipc(kccl_semaphore_t* sem_out,
  * Stream management
  * ========================================================================= */
 
-static cudaStream_t default_op_stream(void);   /* fwd decl */
-
 /* Flush this plugin's outstanding work.
  *
  * With no explicit stream this syncs the caller thread's op stream — the one
