@@ -34,7 +34,7 @@ that only 1/(n₀·…·n_{l-1}) of the data crosses level *l*.
 
 This is the implementation evaluated in the paper
 *"HACCL: A Plugin-Based Heterogeneous AI Accelerator Collective Communication
-Library"* (under review at IEEE Computer Architecture Letters). The library, its
+Library"* (IEEE Computer Architecture Letters, 2026, early access, doi:10.1109/LCA.2026.3749609). The library, its
 plugins, the micro-benchmarks and the measurement scripts used for the
 evaluation are all in this repository, including the vLLM all-reduce
 backend used for the end-to-end inference experiment (see
