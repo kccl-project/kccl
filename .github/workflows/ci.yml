@@ -1,0 +1,37 @@
+# Build and test every pull request and every push to main.
+# CPU-only: the GPU, InfiniBand and vendor-SDK paths still need manual checks
+# (see CONTRIBUTING.md).
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DKCCL_BUILD_GPU_PLUGIN=OFF -DKCCL_BUILD_NPU_PLUGIN=ON -DKCCL_BUILD_DPU_PLUGIN=ON
+
+      - name: Build
+        run: cmake --build build -j"$(nproc)"
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure --timeout 300
+
+      - name: Check Markdown links
+        run: python3 .github/scripts/health.py collect --only docs --out docs.json --fail-on-findings
