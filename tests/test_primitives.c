@@ -48,10 +48,10 @@ static void setup(void) {
         .num_threads        = 1,
         .plugin_path        = NULL,
     };
-    assert(ops->init(&cfg) == KCCL_SUCCESS);
-    assert(ops->channel_create(&ch, NULL, 0, KCCL_TRANSPORT_INTRA_NODE)
-           == KCCL_SUCCESS);
-    assert(ops->sem_create(&sem, NULL) == KCCL_SUCCESS);
+    CHECK(ops->init(&cfg), "init");
+    CHECK(ops->channel_create(&ch, NULL, 0, KCCL_TRANSPORT_INTRA_NODE),
+          "channel_create");
+    CHECK(ops->sem_create(&sem, NULL), "sem_create");
 
     /* Stream: simple malloc (CPU plugin ignores it) */
     stream = (kccl_stream_t)calloc(1, 8);
