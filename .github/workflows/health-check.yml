@@ -14,7 +14,6 @@ on:
 
 permissions:
   contents: read
-  issues: write
 
 concurrency:
   group: health-check
@@ -56,12 +55,20 @@ jobs:
       - name: Collect findings
         run: python3 .github/scripts/health.py collect --logs logs --out findings.json
 
+      # Issues are opened, commented on and closed as the owner of the
+      # HEALTH_CHECK_TOKEN secret (a fine-grained PAT with Issues: read and
+      # write on this repository), not as github-actions[bot].
       - name: Sync issues
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.HEALTH_CHECK_TOKEN }}
           GH_REPO: ${{ github.repository }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: python3 .github/scripts/health.py sync findings.json
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::Secret HEALTH_CHECK_TOKEN is not set (or has been removed)."
+            exit 1
+          fi
+          python3 .github/scripts/health.py sync findings.json
 
       - uses: actions/upload-artifact@v4
         if: always()
