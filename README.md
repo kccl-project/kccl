@@ -710,19 +710,21 @@ Technology Planning & Evaluation (IITP) grant funded by the Korea government
 
 ## Citation
 
-> **Note:** The paper below is currently under review at IEEE Computer
-> Architecture Letters. This entry will be updated with the authors,
-> volume and DOI once it is published.
+> **Note:** The paper is published as an early access article in IEEE
+> Computer Architecture Letters ([IEEE Xplore](https://ieeexplore.ieee.org/document/11770298)).
+> This entry will be updated with the volume, issue and pages once they are assigned.
 
 If you use KCCL in your research, please cite:
 
 ```bibtex
 @article{haccl2026,
-  title   = {HACCL: A Plugin-Based Heterogeneous AI Accelerator Collective
+  author  = {Hooyoung Ahn and Sookwang Lee and Shinyoung Ahn},
+  title   = {{HACCL}: A Plugin-Based Heterogeneous {AI} Accelerator Collective
              Communication Library},
   journal = {IEEE Computer Architecture Letters},
   year    = {2026},
-  note    = {Electronics and Telecommunications Research Institute (ETRI)}
+  doi     = {10.1109/LCA.2026.3749609},
+  note    = {Early access}
 }
 ```
 
