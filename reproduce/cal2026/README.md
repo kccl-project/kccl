@@ -3,7 +3,7 @@
 This directory reproduces the measured figures and tables of
 
 > *HACCL: A Plugin-Based Heterogeneous AI Accelerator Collective Communication
-> Library*, IEEE Computer Architecture Letters (under review).
+> Library*, IEEE Computer Architecture Letters, 2026, early access, doi:10.1109/LCA.2026.3749609.
 
 The paper calls the library HACCL; it is the KCCL library in this repository.
 Plots and CSV columns keep the paper's labels ("HACCL (CPU plugin)",
