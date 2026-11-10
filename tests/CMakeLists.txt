@@ -1,5 +1,9 @@
 cmake_minimum_required(VERSION 3.18)
 
+# The tests check results with assert(); keep it active in Release builds,
+# where CMake adds -DNDEBUG.
+add_compile_options(-UNDEBUG)
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Test: 8 primitives unit test (CPU plugin)
 # ─────────────────────────────────────────────────────────────────────────────
