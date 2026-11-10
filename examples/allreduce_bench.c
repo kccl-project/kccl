@@ -42,7 +42,6 @@ static double now_us(void) {
 
 /* Shared memory region for all ranks' recvbufs */
 static float** g_recvbufs = NULL;
-static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void* rank_thread(void* arg) {
     rank_args_t* r = (rank_args_t*)arg;
