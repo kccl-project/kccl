@@ -1,0 +1,9 @@
+# Keep the GitHub Actions used by the workflows up to date.
+# The vLLM requirements are pinned to the validated version on purpose and
+# are not managed here.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly

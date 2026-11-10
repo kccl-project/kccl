@@ -1,0 +1,79 @@
+# Weekly repository health check.
+#
+# Builds the CPU/NPU/DPU configuration with GCC 13 and GCC 14 under
+# -Wall -Wextra, runs ctest, checks Markdown links and runs ShellCheck.
+# Every problem found becomes a GitHub issue labelled `health-check`;
+# an issue is closed again once the problem is no longer reproduced,
+# and reopened if it comes back. See .github/scripts/health.py.
+name: Health check
+
+on:
+  schedule:
+    - cron: "0 0 * * 1"        # Mondays 00:00 UTC = 09:00 KST
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: health-check
+  cancel-in-progress: false
+
+jobs:
+  health:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchains
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q gcc-13 g++-13 gcc-14 g++-14 shellcheck
+
+      - name: Build and test
+        run: |
+          set +e
+          mkdir -p logs
+          for v in 13 14; do
+            b=build-gcc-$v
+            { cmake -S . -B "$b" -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_C_COMPILER=gcc-$v -DCMAKE_CXX_COMPILER=g++-$v \
+                -DKCCL_BUILD_GPU_PLUGIN=OFF -DKCCL_BUILD_NPU_PLUGIN=ON -DKCCL_BUILD_DPU_PLUGIN=ON \
+                "-DCMAKE_C_FLAGS=-Wall -Wextra -fdiagnostics-color=never" \
+                "-DCMAKE_CXX_FLAGS=-Wall -Wextra -fdiagnostics-color=never" \
+              && cmake --build "$b" -j"$(nproc)" -- -O; } > "logs/build-gcc-$v.log" 2>&1
+            echo $? > "logs/build-gcc-$v.status"
+          done
+          if [ "$(cat logs/build-gcc-13.status)" = 0 ]; then
+            ctest --test-dir build-gcc-13 --output-on-failure --timeout 300 > logs/ctest.log 2>&1
+            echo $? > logs/ctest.status
+          fi
+          tail -n 3 logs/*.log
+          exit 0
+
+      - name: Collect findings
+        run: python3 .github/scripts/health.py collect --logs logs --out findings.json
+
+      # Issues are opened, commented on and closed as the owner of the
+      # HEALTH_CHECK_TOKEN secret (a fine-grained PAT with Issues: read and
+      # write on this repository), not as github-actions[bot].
+      - name: Sync issues
+        env:
+          GH_TOKEN: ${{ secrets.HEALTH_CHECK_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::Secret HEALTH_CHECK_TOKEN is not set (or has been removed)."
+            exit 1
+          fi
+          python3 .github/scripts/health.py sync findings.json
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: health-check-logs
+          path: |
+            logs/
+            findings.json
