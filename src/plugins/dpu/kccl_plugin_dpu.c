@@ -283,8 +283,10 @@ kccl_result_t kccl_dpu_bootstrap(kccl_comm_t comm, void* recvbuf, size_t size,
         x->win      = recvbuf;
         x->win_size = size;
         r = rdma_reg_ptr(recvbuf, size, &x->win_mh);
-        if (r == KCCL_SUCCESS && !(x->staging = malloc(DPU_STAGING_BYTES)))
+        void* staging = NULL;
+        if (r == KCCL_SUCCESS && posix_memalign(&staging, 4096, DPU_STAGING_BYTES))
             r = KCCL_ERR_OUT_OF_MEMORY;
+        x->staging = staging;
         if (r == KCCL_SUCCESS)
             r = rdma_reg_ptr(x->staging, DPU_STAGING_BYTES, &x->staging_mh);
         void* rcomm = NULL;
@@ -350,8 +352,7 @@ static kccl_result_t dpu_mem_alloc(kccl_memory_t* handle_out,
     if (!m) return KCCL_ERR_OUT_OF_MEMORY;
 
     (void)flags;
-    m->ptr = malloc(size);
-    if (!m->ptr) { free(m); return KCCL_ERR_OUT_OF_MEMORY; }
+    if (posix_memalign(&m->ptr, 4096, size)) { free(m); return KCCL_ERR_OUT_OF_MEMORY; }
     memset(m->ptr, 0, size);
 
     m->size = size;

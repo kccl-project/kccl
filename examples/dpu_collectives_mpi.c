@@ -53,6 +53,10 @@ static int report(const char* name, size_t bytes, int ok) {
     return all_ok;
 }
 
+static void* page_alloc(size_t n) {
+    return aligned_alloc(4096, (n + 4095) & ~(size_t)4095);
+}
+
 int main(int argc, char** argv) {
     MPI_Init(&argc, &argv);
     MPI_Comm_rank(MPI_COMM_WORLD, &g_rank);
@@ -70,10 +74,11 @@ int main(int argc, char** argv) {
                           .max_buffer_size = win_bytes };
     kccl_comm_t comm;
     CHECK(kccl_comm_create(&comm, n, g_rank, ops, &cfg));
-    float* win  = calloc(1, win_bytes);
+    float* win  = page_alloc(win_bytes);
     float* send = malloc(win_bytes);
     float* out  = malloc(max_bytes);
     if (!win || !send || !out) MPI_Abort(MPI_COMM_WORLD, 1);
+    memset(win, 0, win_bytes);
     CHECK(kccl_dpu_bootstrap(comm, win, win_bytes, mpi_allgather, NULL));
 
     int fails = 0;

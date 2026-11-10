@@ -460,6 +460,46 @@ static void rail_mem_dereg(dr_ctx_t* v, struct ibv_mr* mh) {
     pthread_mutex_unlock(&v->mr_lock);
 }
 
+/* Kernel page size of the mapping that holds ptr, from /proc/self/smaps;
+ * 0 if unknown.  Transparent huge pages still report 4 KiB here. */
+static size_t mapping_page_size(const void* ptr) {
+    FILE* f = fopen("/proc/self/smaps", "r");
+    if (!f) return 0;
+    char* line = NULL;
+    size_t cap = 0;
+    int in_vma = 0;
+    size_t kb = 0;
+    while (getline(&line, &cap, f) > 0) {
+        unsigned long lo, hi;
+        if (sscanf(line, "%lx-%lx ", &lo, &hi) == 2) {
+            if (in_vma) break;
+            in_vma = (uintptr_t)ptr >= lo && (uintptr_t)ptr < hi;
+        } else if (in_vma && sscanf(line, "KernelPageSize: %zu kB", &kb) == 1) {
+            break;
+        }
+    }
+    free(line);
+    fclose(f);
+    return kb * 1024;
+}
+
+#define DR_UNALIGNED_WARN_BYTES ((size_t)16 << 20)
+
+/* Warn once when a large buffer on 4 KiB pages is not page-aligned. */
+static void warn_unaligned(const void* ptr, size_t size) {
+    static int warned;
+    if (size < DR_UNALIGNED_WARN_BYTES || __atomic_load_n(&warned, __ATOMIC_RELAXED))
+        return;
+    size_t page = mapping_page_size(ptr);
+    if (page == 0 || page >= ((size_t)2 << 20) || (uintptr_t)ptr % page == 0) return;
+    if (__atomic_exchange_n(&warned, 1, __ATOMIC_RELAXED)) return;
+    fprintf(stderr, "[KCCL:dpu] rdma: warning: registered buffer %p (%zu MiB) does "
+                    "not start on a %zu KiB page boundary; on some NICs this lowers "
+                    "RDMA bandwidth under packet loss. Allocate it page-aligned "
+                    "or from hugetlb pages (see README, Large buffers)\n",
+            ptr, size >> 20, page >> 10);
+}
+
 kccl_result_t dpu_rdma_mem_reg(void* vset, void* ptr, size_t size, void** mh) {
     dr_set_t* set = vset;
     if (!ptr || size == 0 || !mh) return KCCL_ERR_INVALID_ARGUMENT;
@@ -472,6 +512,7 @@ kccl_result_t dpu_rdma_mem_reg(void* vset, void* ptr, size_t size, void** mh) {
             return r;
         }
     }
+    warn_unaligned(ptr, size);
     *mh = m;
     return KCCL_SUCCESS;
 }
