@@ -331,7 +331,7 @@ for (size_t i = 0; i < count; i++) d[i] += s[i];
 ```
 
 INT8, INT32, INT64, FLOAT32, FLOAT64를 모두 지원합니다.
-AVG는 SUM과 동일하게 처리하며, 집합통신 완료 후 `1/N` 스케일링을 후처리로 적용합니다.
+AVG는 SUM과 동일하게 처리하며, 집합통신 완료 후 `1/N` 스케일링을 후처리로 적용합니다. 스케일링은 FLOAT32/FLOAT64에만 적용하고(정수형은 합), 호스트에서 하므로 GPU 통신자에서는 `KCCL_ERR_NOT_SUPPORTED`를 반환합니다.
 
 **GPU 플러그인 구현** (`kccl_plugin_gpu.cpp:709`)
 

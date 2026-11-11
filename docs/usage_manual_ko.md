@@ -1855,7 +1855,7 @@ except RuntimeError as e:
 | `KCCL_REDUCE_PROD` | `kccl.OP_PROD` | 원소별 곱 | AllReduce, ReduceScatter, Reduce |
 | `KCCL_REDUCE_MAX` | `kccl.OP_MAX` | 원소별 최댓값 | AllReduce, ReduceScatter, Reduce |
 | `KCCL_REDUCE_MIN` | `kccl.OP_MIN` | 원소별 최솟값 | AllReduce, ReduceScatter, Reduce |
-| `KCCL_REDUCE_AVG` | `kccl.OP_AVG` | 원소별 평균 | AllReduce, ReduceScatter, Reduce |
+| `KCCL_REDUCE_AVG` | `kccl.OP_AVG` | 원소별 평균 (FLOAT32/FLOAT64; 정수형은 합, GPU 통신자는 미지원) | AllReduce, ReduceScatter, Reduce |
 
 ---
 
