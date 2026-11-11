@@ -51,6 +51,7 @@ typedef struct kccl_memory_s {
     int     shm_fd;
     char    shm_name[128];
     int     is_registered;   /* 0=allocated here, 1=registered external */
+    int     is_mapped;       /* ptr came from mmap, not malloc */
 } cpu_memory_t;
 
 typedef struct kccl_channel_s {
@@ -167,6 +168,8 @@ static kccl_result_t cpu_mem_alloc(kccl_memory_t* handle_out,
             /* Retry without MAP_LOCKED if RLIMIT_MEMLOCK exceeded */
             m->ptr = malloc(size);
             if (!m->ptr) { free(m); return KCCL_ERR_OUT_OF_MEMORY; }
+        } else {
+            m->is_mapped = 1;
         }
         memset(m->ptr, 0, size);
         m->shm_fd = -1;
@@ -185,6 +188,8 @@ static kccl_result_t cpu_mem_free(kccl_memory_t handle) {
         close(m->shm_fd);
         if (!m->is_registered)
             shm_unlink(m->shm_name);
+    } else if (m->is_mapped) {
+        munmap(m->ptr, m->size);
     } else {
         free(m->ptr);
     }
