@@ -116,6 +116,14 @@ without congestion control; enable ECN-based congestion control (DCQCN) on
 the NICs and switches. The plugin warns once when it registers such a
 buffer of 16 MiB or more.
 
+### Send buffers
+
+A put from memory the NIC has not registered is copied through a 4 MiB
+staging buffer first.  Register send buffers that are reused, such as the
+`sendbuf` of `kccl_alltoall`, with `kccl_mem_register(&h, buf, size,
+KCCL_MEM_HOST, comm)` (or allocate them with `kccl_mem_alloc`) after
+`kccl_dpu_init`, so that puts read them directly.
+
 Measured bandwidth and the effect of each setting are in
 [performance.md](performance.md).
 

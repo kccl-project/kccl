@@ -168,10 +168,13 @@ kccl_result_t kccl_stream_release(kccl_comm_t comm, kccl_stream_t stream);
  * ========================================================================= */
 
 /**
- * Allocate device memory via the active plugin.
+ * Allocate memory through the communicator's plugin: device memory for GPU
+ * plugins, host memory the transport can read and write for the others.
+ * Release it with kccl_mem_free(), before destroying the communicator.
+ * The handle is the plugin's own and can go into kccl_buffer_t.mem_handle.
  *
  * @param handle  Output memory handle
- * @param ptr     Output: device pointer
+ * @param ptr     Output: pointer to the memory
  * @param size    Bytes to allocate
  * @param flags   Memory flags (KCCL_MEM_*)
  */
@@ -184,7 +187,10 @@ kccl_result_t kccl_mem_alloc(
 );
 
 /**
- * Register existing memory for RDMA / peer access.
+ * Register existing memory with the communicator's plugin, so that RDMA
+ * transports can read and write it without staging.  Release it with
+ * kccl_mem_deregister(), before freeing the memory or destroying the
+ * communicator.
  */
 kccl_result_t kccl_mem_register(
     kccl_memory_t*   handle,

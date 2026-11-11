@@ -629,3 +629,83 @@ kccl_result_t kccl_comm_open_peer_ipc_sem(kccl_comm_t comm_h, int peer,
     comm->semaphores[peer] = sem;
     return KCCL_SUCCESS;
 }
+
+/* =========================================================================
+ * Memory management
+ * ========================================================================= */
+
+/* Plugin handles returned by kccl_mem_alloc/register, with the ops that
+ * free them.  Handles stay plugin-native so they can go into kccl_buffer_t. */
+typedef struct { kccl_memory_t mem; const kccl_plugin_ops_t* ops; } mem_entry_t;
+static mem_entry_t*    g_mem;
+static int             g_nmem, g_cap_mem;
+static pthread_mutex_t g_mem_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static kccl_result_t mem_track(kccl_memory_t mem, const kccl_plugin_ops_t* ops) {
+    pthread_mutex_lock(&g_mem_lock);
+    if (g_nmem == g_cap_mem) {
+        int cap = g_cap_mem ? 2 * g_cap_mem : 16;
+        mem_entry_t* n = realloc(g_mem, (size_t)cap * sizeof(*n));
+        if (!n) { pthread_mutex_unlock(&g_mem_lock); return KCCL_ERR_OUT_OF_MEMORY; }
+        g_mem = n;
+        g_cap_mem = cap;
+    }
+    g_mem[g_nmem++] = (mem_entry_t){ mem, ops };
+    pthread_mutex_unlock(&g_mem_lock);
+    return KCCL_SUCCESS;
+}
+
+static const kccl_plugin_ops_t* mem_untrack(kccl_memory_t mem) {
+    const kccl_plugin_ops_t* ops = NULL;
+    pthread_mutex_lock(&g_mem_lock);
+    for (int i = 0; i < g_nmem; i++) {
+        if (g_mem[i].mem == mem) {
+            ops = g_mem[i].ops;
+            g_mem[i] = g_mem[--g_nmem];
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_mem_lock);
+    return ops;
+}
+
+kccl_result_t kccl_mem_alloc(kccl_memory_t* handle, void** ptr, size_t size,
+                             kccl_mem_flags_t flags, kccl_comm_t comm_h) {
+    kccl_comm_impl_t* comm = (kccl_comm_impl_t*)comm_h;
+    if (!handle || !ptr || !size || !comm || !comm->ops->mem_alloc)
+        return KCCL_ERR_INVALID_ARGUMENT;
+    kccl_memory_t mem;
+    kccl_result_t r = comm->ops->mem_alloc(&mem, size, flags);
+    if (r != KCCL_SUCCESS) return r;
+    r = mem_track(mem, comm->ops);
+    if (r != KCCL_SUCCESS) { comm->ops->mem_free(mem); return r; }
+    *handle = mem;
+    *ptr = *(void**)mem;   /* ptr is the first field of every plugin memory struct */
+    return KCCL_SUCCESS;
+}
+
+kccl_result_t kccl_mem_register(kccl_memory_t* handle, void* ptr, size_t size,
+                                kccl_mem_flags_t flags, kccl_comm_t comm_h) {
+    kccl_comm_impl_t* comm = (kccl_comm_impl_t*)comm_h;
+    if (!handle || !ptr || !size || !comm || !comm->ops->mem_register)
+        return KCCL_ERR_INVALID_ARGUMENT;
+    kccl_memory_t mem;
+    kccl_result_t r = comm->ops->mem_register(&mem, ptr, size, flags);
+    if (r != KCCL_SUCCESS) return r;
+    r = mem_track(mem, comm->ops);
+    if (r != KCCL_SUCCESS) { comm->ops->mem_deregister(mem); return r; }
+    *handle = mem;
+    return KCCL_SUCCESS;
+}
+
+kccl_result_t kccl_mem_free(kccl_memory_t handle) {
+    const kccl_plugin_ops_t* ops = handle ? mem_untrack(handle) : NULL;
+    if (!ops) return KCCL_ERR_INVALID_ARGUMENT;
+    return ops->mem_free(handle);
+}
+
+kccl_result_t kccl_mem_deregister(kccl_memory_t handle) {
+    const kccl_plugin_ops_t* ops = handle ? mem_untrack(handle) : NULL;
+    if (!ops) return KCCL_ERR_INVALID_ARGUMENT;
+    return ops->mem_deregister(handle);
+}

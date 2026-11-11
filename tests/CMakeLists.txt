@@ -67,6 +67,15 @@ add_test(NAME test_allreduce_nranks COMMAND test_allreduce_nranks)
 set_tests_properties(test_allreduce_nranks PROPERTIES TIMEOUT 120)
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Test: kccl_mem_* API (CPU)
+# ─────────────────────────────────────────────────────────────────────────────
+add_executable(test_mem_api test_mem_api.c)
+target_link_libraries(test_mem_api PRIVATE kccl kccl_plugin_cpu)
+target_include_directories(test_mem_api PRIVATE ${CMAKE_SOURCE_DIR}/include)
+add_test(NAME test_mem_api COMMAND test_mem_api)
+set_tests_properties(test_mem_api PROPERTIES TIMEOUT 60)
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Benchmark: INTER-NODE primitive dispatch overhead (raw ibverbs vs. ops->*)
 # Produces the IB HDR / inter-node plugin-abstraction-overhead data.
 # Requires the IB RDMA plugin (libibverbs + CUDA) and MPI. Run with 2 ranks
