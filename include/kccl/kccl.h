@@ -318,8 +318,9 @@ kccl_result_t kccl_allreduce_ring_ag(
  * sendbuf holds nranks * count elements; rank r receives chunk r (count
  * elements) in recvbuf.  Each rank's registered receive buffer must hold
  * nranks * count elements, and this rank's own buffer must be registered
- * (see kccl_comm_register_peer_buf); with two ranks a legacy path also works
- * without it.
+ * (see kccl_comm_register_peer_buf); otherwise the call fails with
+ * KCCL_ERR_INVALID_ARGUMENT.  On the host, recvbuf and sendbuf may be the
+ * registered buffer itself; on GPU, recvbuf must not overlap it.
  *
  * Primitives used: put, signal, wait, reduce
  */
@@ -457,7 +458,7 @@ kccl_result_t kccl_broadcast_primitive(
  * Calling it with peer_rank == this rank records this rank's *own* receive
  * buffer (the one peers PUT into).  kccl_comm_exchange_peer_info() does this
  * automatically.  kccl_broadcast() into a private buffer and
- * kccl_reducescatter() for more than two ranks need it.
+ * kccl_reducescatter() need it.
  *
  * @param comm      Communicator
  * @param peer_rank Rank index (0..nranks-1); this rank registers its own buffer

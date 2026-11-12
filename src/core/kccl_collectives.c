@@ -3271,102 +3271,62 @@ kccl_result_t kccl_reducescatter(
         return KCCL_ERR_INVALID_ARGUMENT;
     }
 
-    /* General path: ring reduce-scatter into this rank's registered receive
-     * buffer (the only area peers can PUT into), then deliver chunk `rank`.
+    /* Ring reduce-scatter into this rank's registered receive buffer (the
+     * only area peers can PUT into), then deliver chunk `rank`.
      *
      * The ring leaves chunk (rank+1) % N fully reduced on rank `rank`, i.e.
      * chunk r ends up on rank r-1.  One extra chunk-sized PUT from each rank
      * to its successor moves every chunk to its owner; the barrier in between
      * keeps that PUT from landing while the ring is still reading the
-     * region.  Requires the caller to have registered its own buffer with
-     * room for nranks * count elements (kccl_comm_exchange_peer_info does). */
-    if (comm->own_buf && comm->own_buf_size >= total && comm->own_buf != recvbuf) {
-        int have = -1;
-        ret = kccl_allreduce_ring_rs(sendbuf, comm->own_buf,
-                                     (size_t)nranks * count, dtype, op,
-                                     comm_h, stream, &have);
-        if (ret != KCCL_SUCCESS) return ret;
-        if (have < 0) have = send_to;
-        ret = kccl_barrier(comm_h, stream);
-        if (ret != KCCL_SUCCESS) return ret;
-
-        if (comm->peer_buf_sizes[send_to] < total) {
-            fprintf(stderr, "[KCCL] reducescatter: peer %d registered %zu bytes, "
-                            "need %zu\n", send_to, comm->peer_buf_sizes[send_to], total);
+     * region.  recvbuf may be the registered buffer itself. */
+    /* Every rank sees the same sizes, so all of them reject together. */
+    for (int p = 0; p < nranks; p++) {
+        const size_t have_sz = p == rank ? (comm->own_buf ? comm->own_buf_size : 0)
+                                         : comm->peer_buf_sizes[p];
+        if (have_sz < total) {
+            fprintf(stderr, "[KCCL] reducescatter: rank %d registered %zu bytes; every "
+                            "rank's receive buffer must hold nranks * count elements "
+                            "(%zu bytes)\n", p, have_sz, total);
             return KCCL_ERR_INVALID_ARGUMENT;
         }
-        kccl_buffer_t lb = { .ptr=(char*)comm->own_buf + (size_t)have * chunk,
-                             .size=chunk, .dtype=dtype, .count=count };
-        kccl_buffer_t rb = { .ptr=(char*)comm->peer_bufs[send_to] + (size_t)send_to * chunk,
-                             .size=chunk, .dtype=dtype, .count=count };
-        ret = comm->ops->put(comm->channels[send_to], send_to, &lb, &rb, chunk, stream);
-        if (ret != KCCL_SUCCESS) return ret;
-        if (comm->ops->stream_sync && !comm->ops->stream_ordered_sync)
-            comm->ops->stream_sync(stream);
-        ret = comm->ops->signal(comm->channels[send_to], send_to,
-                                comm->semaphores[send_to], stream);
-        if (ret != KCCL_SUCCESS) return ret;
-        comm->recv_counters[recv_from]++;
-        ret = comm->ops->wait(comm->channels[recv_from], recv_from,
-                              comm->semaphores[rank],
-                              comm->recv_counters[recv_from], KCCL_WAIT_TIMEOUT_US, stream);
-        if (ret != KCCL_SUCCESS) return ret;
-
-        if (comm->device_type == KCCL_DEVICE_GPU && comm->ops->mem_copy)
-            return comm->ops->mem_copy(recvbuf, (char*)comm->own_buf + (size_t)rank * chunk, chunk);
-        memcpy(recvbuf, (char*)comm->own_buf + (size_t)rank * chunk, chunk);
-        return KCCL_SUCCESS;
     }
-    if (nranks > 2)
-        fprintf(stderr, "[KCCL] reducescatter: own receive buffer not registered; "
-                        "the fallback path is correct only for nranks == 2\n");
-    void* peer_next_recv = comm->peer_bufs[send_to];
-
-    /* work = accumulator (copy of sendbuf so we preserve the original) */
-    void* work = malloc(total);
-    if (!work) return KCCL_ERR_OUT_OF_MEMORY;
-    memcpy(work, sendbuf, total);
-
-    /* recv_area: temporary area where peers PUT incoming data
-     * We allocate a separate area so peers can PUT without clobbering work. */
-    void* recv_area = calloc(1, total);
-    if (!recv_area) { free(work); return KCCL_ERR_OUT_OF_MEMORY; }
-
-    /* For ReduceScatter, peer_bufs[send_to] should point to peer's recv_area.
-     * Since each rank uses its own recv_area, we need peers to PUT into OUR recv_area.
-     * This requires peer registration of recv_area, not recvbuf/work.
-     * For simplicity: reuse recvbuf as the recv_area (recvbuf is size `chunk`,
-     * so it only holds our chunk). Peers PUT to recvbuf (size chunk) — OK for N=2.
-     *
-     * For general N, we use the comm's registered peer_bufs which the caller
-     * has set to point to a full-size buffer. */
-
-    for (int step = 0; step < nranks - 1; step++) {
-        int send_chunk = ((rank - step) % nranks + nranks) % nranks;
-        int recv_chunk = ((rank - step - 1) % nranks + nranks) % nranks;
-
-        size_t send_off  = (size_t)send_chunk * chunk;
-        size_t recv_off  = (size_t)recv_chunk * chunk;
-
-        /* PUT work[send_chunk] to peer_next's registered buffer at that offset */
-        RING_PUT(send_to, work, peer_next_recv, send_off, chunk, dtype);
-        RING_SYNC(send_to, recv_from);
-
-        /* Peer PUT its chunk into recv_area[recv_chunk].
-         * Accumulate into work: work[recv_chunk] += recv_area[recv_chunk] */
-        cpu_local_reduce((char*)work      + recv_off,
-                         (char*)recv_area + recv_off,
-                         count, dtype, op);
+    const uintptr_t rb0 = (uintptr_t)recvbuf, ob0 = (uintptr_t)comm->own_buf;
+    if (comm->device_type == KCCL_DEVICE_GPU &&
+        rb0 < ob0 + comm->own_buf_size && ob0 < rb0 + chunk) {
+        fprintf(stderr, "[KCCL] reducescatter: on GPU, recvbuf must not overlap the "
+                        "registered receive buffer\n");
+        return KCCL_ERR_NOT_SUPPORTED;
     }
-
-    /* my_chunk = (rank + 1) % nranks — copy to recvbuf */
-    int my_chunk = (rank + 1) % nranks;
-    memcpy(recvbuf, (char*)work + (size_t)my_chunk * chunk, chunk);
-
-cleanup:
-    free(work);
-    free(recv_area);
-    return ret;
+    int have = -1;
+    ret = kccl_allreduce_ring_rs(sendbuf, comm->own_buf,
+                                 (size_t)nranks * count, dtype, op,
+                                 comm_h, stream, &have);
+    if (ret != KCCL_SUCCESS) return ret;
+    if (have < 0) have = send_to;
+    ret = kccl_barrier(comm_h, stream);
+    if (ret != KCCL_SUCCESS) return ret;
+    kccl_buffer_t lb = { .ptr=(char*)comm->own_buf + (size_t)have * chunk,
+                         .size=chunk, .dtype=dtype, .count=count };
+    kccl_buffer_t rb = { .ptr=(char*)comm->peer_bufs[send_to] + (size_t)send_to * chunk,
+                         .size=chunk, .dtype=dtype, .count=count };
+    ret = comm->ops->put(comm->channels[send_to], send_to, &lb, &rb, chunk, stream);
+    if (ret != KCCL_SUCCESS) return ret;
+    if (comm->ops->stream_sync && !comm->ops->stream_ordered_sync)
+        comm->ops->stream_sync(stream);
+    ret = comm->ops->signal(comm->channels[send_to], send_to,
+                            comm->semaphores[send_to], stream);
+    if (ret != KCCL_SUCCESS) return ret;
+    comm->recv_counters[recv_from]++;
+    ret = comm->ops->wait(comm->channels[recv_from], recv_from,
+                          comm->semaphores[rank],
+                          comm->recv_counters[recv_from], KCCL_WAIT_TIMEOUT_US, stream);
+    if (ret != KCCL_SUCCESS) return ret;
+    const void* mine = (char*)comm->own_buf + (size_t)rank * chunk;
+    if (recvbuf == mine) return KCCL_SUCCESS;
+    if (comm->device_type == KCCL_DEVICE_GPU && comm->ops->mem_copy)
+        return comm->ops->mem_copy(recvbuf, mine, chunk);
+    memmove(recvbuf, mine, chunk);
+    return KCCL_SUCCESS;
 }
 
 /* ─────────────────────────────────────────────────────────────────────────

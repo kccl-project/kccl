@@ -85,6 +85,15 @@ add_test(NAME test_reduce_nranks COMMAND test_reduce_nranks)
 set_tests_properties(test_reduce_nranks PROPERTIES TIMEOUT 120)
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Test: ReduceScatter for 2-5 pthread ranks (CPU), private, window, in place
+# ─────────────────────────────────────────────────────────────────────────────
+add_executable(test_reducescatter_nranks test_reducescatter_nranks.c)
+target_link_libraries(test_reducescatter_nranks PRIVATE kccl kccl_plugin_cpu Threads::Threads)
+target_include_directories(test_reducescatter_nranks PRIVATE ${CMAKE_SOURCE_DIR}/include)
+add_test(NAME test_reducescatter_nranks COMMAND test_reducescatter_nranks)
+set_tests_properties(test_reducescatter_nranks PROPERTIES TIMEOUT 120)
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Benchmark: INTER-NODE primitive dispatch overhead (raw ibverbs vs. ops->*)
 # Produces the IB HDR / inter-node plugin-abstraction-overhead data.
 # Requires the IB RDMA plugin (libibverbs + CUDA) and MPI. Run with 2 ranks
