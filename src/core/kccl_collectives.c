@@ -2206,11 +2206,12 @@ static int hier_pipeline_slices(size_t total, int nlevels) {
  * the way, the schedule lands theirs somewhere else — in the half of the parent
  * range this rank gave up one level ago.  Those bytes were PUT to the peer and
  * read for the last time by that level's RING_SYNC; the next thing to touch
- * them is the same level's all-gather on the way out, which runs strictly after
- * every deeper level has finished.  They are free, they are exactly the size
- * needed, and both members of a two-rank group derive the same offset because
- * they agree on every index above the level.  A ragged split can leave the
- * vacated half short, and that slice falls back to staging (zc_stash).
+ * them is the same level's all-gather on the way out, which waits on a barrier
+ * until both ranks of the level have finished their descent.  They are
+ * free, they are exactly the size needed, and both members of a two-rank group
+ * derive the same offset because they agree on every index above the level.
+ * A ragged split can leave the vacated half short, and that slice falls back
+ * to staging (zc_stash).
  *
  * Why "two-shot": with two ranks per level each level degenerates to one send
  * and one gather, so the whole collective is a scatter shot followed by a
@@ -2745,7 +2746,8 @@ static kccl_result_t hier_pipelined(const void* sendbuf, void* recvbuf, void* wo
              * gave up one level ago.  Those bytes were PUT to the peer and read
              * for the last time by that level's RING_SYNC, and nothing touches
              * them again until the same level's all-gather on the way out, which
-             * runs strictly after every deeper level has finished.  So they are
+             * waits on a barrier until both ranks have finished their descent.
+             * So they are
              * free, they are exactly the size we need, and both members of the
              * group compute the same offset because they agree on every index
              * above this level.
@@ -2874,6 +2876,15 @@ static kccl_result_t hier_pipelined(const void* sendbuf, void* recvbuf, void* wo
             if (l + 1 < nlevels) {
                 ret = level_handoff_flush(C(level_comms[l + 1]),
                                           C(level_comms[l]), stream);
+                if (ret != KCCL_SUCCESS) return ret;
+            }
+            /* Two-shot: level l+1 landed its peer's chunks in the half this
+             * rank vacated at level l, which is where this level's all-gather
+             * writes.  Wait until the peer is done reading its own. */
+            if (zc && l + 1 < nlevels && s == 0) {
+                PROF_TICK(t_ubar);
+                ret = comm_barrier(C(level_comms[l]), stream);
+                PROF_ADD(tl_prof.bar_us[l], t_ubar);
                 if (ret != KCCL_SUCCESS) return ret;
             }
             ret = ag2_issue(C(level_comms[l]), recvbuf,

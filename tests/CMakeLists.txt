@@ -73,6 +73,9 @@ if(TARGET kccl_plugin_dpu)
         ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src/plugins/dpu)
     add_test(NAME test_allreduce_hier_dpu COMMAND test_allreduce_hier_dpu)
     set_tests_properties(test_allreduce_hier_dpu PROPERTIES TIMEOUT 120)
+    add_test(NAME test_allreduce_hier_dpu_2shot COMMAND test_allreduce_hier_dpu)
+    set_tests_properties(test_allreduce_hier_dpu_2shot PROPERTIES TIMEOUT 120
+                         ENVIRONMENT "KCCL_HIER_PIPELINE=2;KCCL_HIER_ALGO=2shot")
 endif()
 
 # ─────────────────────────────────────────────────────────────────────────────
