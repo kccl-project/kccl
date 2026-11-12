@@ -66,6 +66,15 @@ target_include_directories(test_allreduce_nranks PRIVATE ${CMAKE_SOURCE_DIR}/inc
 add_test(NAME test_allreduce_nranks COMMAND test_allreduce_nranks)
 set_tests_properties(test_allreduce_nranks PROPERTIES TIMEOUT 120)
 
+if(TARGET kccl_plugin_dpu)
+    add_executable(test_allreduce_hier_dpu test_allreduce_hier_dpu.c)
+    target_link_libraries(test_allreduce_hier_dpu PRIVATE kccl kccl_plugin_dpu Threads::Threads)
+    target_include_directories(test_allreduce_hier_dpu PRIVATE
+        ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src/plugins/dpu)
+    add_test(NAME test_allreduce_hier_dpu COMMAND test_allreduce_hier_dpu)
+    set_tests_properties(test_allreduce_hier_dpu PROPERTIES TIMEOUT 120)
+endif()
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Test: Reduce for 2-5 pthread ranks (CPU), every rank as root
 # ─────────────────────────────────────────────────────────────────────────────
