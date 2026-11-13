@@ -41,6 +41,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -483,7 +485,109 @@ static size_t mapping_page_size(const void* ptr) {
     return kb * 1024;
 }
 
+typedef struct {
+    size_t page;       /* smallest KernelPageSize; THP reports 4 KiB; 0 if unknown */
+    int    nohuge;     /* some mapping has VmFlags nh (MADV_NOHUGEPAGE) */
+    int    huge;       /* AnonHugePages of each mapping could cover the range */
+    int    swapped;    /* some mapping has pages in swap */
+} dr_mapping_t;
+
+/* The mappings that [ptr, ptr + size) overlaps, from /proc/self/smaps. */
+static dr_mapping_t mapping_info(const void* ptr, size_t size) {
+    dr_mapping_t m = { 0, 0, 1, 0 };
+    FILE* f = fopen("/proc/self/smaps", "r");
+    if (!f) { m.huge = 0; return m; }
+    const uintptr_t a = (uintptr_t)ptr, b = a + size;
+    char* line = NULL;
+    size_t cap = 0, kb, part = 0;
+    int in = 0, seen = 0;
+    while (getline(&line, &cap, f) > 0) {
+        unsigned long lo, hi;
+        if (sscanf(line, "%lx-%lx ", &lo, &hi) == 2) {
+            in = lo < b && hi > a;
+            part = (hi < b ? hi : b) - (lo > a ? lo : a);
+            seen |= in;
+        } else if (!in) {
+            continue;
+        } else if (sscanf(line, "KernelPageSize: %zu kB", &kb) == 1) {
+            if (m.page == 0 || kb * 1024 < m.page) m.page = kb * 1024;
+        } else if (sscanf(line, "Swap: %zu kB", &kb) == 1) {
+            if (kb) m.swapped = 1;
+        } else if (sscanf(line, "AnonHugePages: %zu kB", &kb) == 1) {
+            if (kb * 1024 < part) m.huge = 0;
+        } else if (strncmp(line, "VmFlags:", 8) == 0) {
+            if (strstr(line, " nh")) m.nohuge = 1;
+        }
+    }
+    free(line);
+    fclose(f);
+    if (!seen) m.huge = 0;
+    return m;
+}
+
 #define DR_UNALIGNED_WARN_BYTES ((size_t)16 << 20)
+#define DR_HUGE_BYTES           ((size_t)2 << 20)
+#define DR_HUGE_MIN_BYTES       ((size_t)64 << 20)
+
+#ifndef MADV_COLLAPSE
+#define MADV_COLLAPSE 25
+#endif
+
+/* One 4 KiB page in a region makes the NIC translate all of it in 4 KiB
+ * pages, which slows it down once a few hundred MiB are in use in both
+ * directions.  Move a large buffer that covers whole 2 MiB pages to
+ * transparent huge pages before registering it, and warn once if it stays on
+ * 4 KiB pages.  Pages not written yet need only MADV_HUGEPAGE: registration
+ * faults them in as huge pages.  Skipped when the caller turned THP off
+ * (MADV_NOHUGEPAGE, PR_SET_THP_DISABLE, KCCL_DPU_HUGE_PAGES=0).  Scanning
+ * smaps after registration slowed transfers on some kernels, so the full scan
+ * runs only here. */
+/* No page of the page-aligned range is resident yet. */
+static int unpopulated(void* ptr, size_t size) {
+    const size_t n = size / 4096;
+    unsigned char* vec = malloc(n);
+    if (!vec) return 0;
+    int empty = mincore(ptr, size, vec) == 0;
+    for (size_t i = 0; empty && i < n; i++) empty = !(vec[i] & 1);
+    free(vec);
+    return empty;
+}
+
+static void prefer_huge_pages(void* ptr, size_t size) {
+    static int warned;
+    if (size < DR_HUGE_MIN_BYTES || !dpu_huge_pages_enabled()) return;
+    if (prctl(PR_GET_THP_DISABLE, 0, 0, 0, 0) > 0) return;
+    dr_mapping_t m = mapping_info(ptr, size);
+    if (m.page != 4096 || m.nohuge) return;
+    const int aligned = (uintptr_t)ptr % DR_HUGE_BYTES == 0 && size % DR_HUGE_BYTES == 0;
+    const char* call = "MADV_HUGEPAGE";
+    int err = 0;
+    if (aligned) {
+        if (madvise(ptr, size, MADV_HUGEPAGE) == 0) {
+            if (!m.swapped && unpopulated(ptr, size)) return;
+            call = "MADV_COLLAPSE";
+            if (madvise(ptr, size, MADV_COLLAPSE) == 0) return;
+        }
+        err = errno;
+    }
+    /* smaps cannot tell where the huge pages lie; only skip the warning. */
+    if (m.huge) return;
+    if (__atomic_exchange_n(&warned, 1, __ATOMIC_RELAXED)) return;
+    if (!aligned)
+        fprintf(stderr, "[KCCL:dpu] rdma: warning: registered buffer %p (%zu MiB) is "
+                        "on 4 KiB pages, which lowers RDMA bandwidth for large messages. "
+                        "Allocate it on 2 MiB boundaries in whole 2 MiB pages, with "
+                        "kccl_mem_alloc(), or from hugetlb pages (see README, Large "
+                        "buffers)\n", ptr, size >> 20);
+    else
+        fprintf(stderr, "[KCCL:dpu] rdma: warning: registered buffer %p (%zu MiB) is "
+                        "on 4 KiB pages, which lowers RDMA bandwidth for large messages, "
+                        "and could not be moved to huge pages (%s: %s; MADV_COLLAPSE "
+                        "needs Linux 6.1 or later). Allocate it with kccl_mem_alloc(), "
+                        "call madvise(MADV_HUGEPAGE) on it before first writing it, or "
+                        "use hugetlb pages (see README, Large buffers)\n",
+                ptr, size >> 20, call, strerror(err));
+}
 
 /* Warn once when a large buffer on 4 KiB pages is not page-aligned. */
 static void warn_unaligned(const void* ptr, size_t size) {
@@ -505,6 +609,7 @@ kccl_result_t dpu_rdma_mem_reg(void* vset, void* ptr, size_t size, void** mh) {
     if (!ptr || size == 0 || !mh) return KCCL_ERR_INVALID_ARGUMENT;
     dr_mh_t* m = calloc(1, sizeof(*m));
     if (!m) return KCCL_ERR_OUT_OF_MEMORY;
+    prefer_huge_pages(ptr, size);
     for (; m->nrails < set->nrails; m->nrails++) {
         kccl_result_t r = rail_mem_reg(set->rail[m->nrails], ptr, size, &m->mr[m->nrails]);
         if (r != KCCL_SUCCESS) {
