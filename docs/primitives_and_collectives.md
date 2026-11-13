@@ -709,31 +709,43 @@ reduce : root가 수신 데이터를 scratch_ptr에 누적 (cpu_local_reduce)
 
 **기능**: 각 rank가 모든 다른 rank에 고유 청크를 전달하고, 모든 rank로부터 고유 청크를 수신합니다.
 
-**알고리즘**: 페어와이즈 교환 (`kccl_alltoall`, `kccl_collectives.c:812`)
+**알고리즘**: 페어와이즈 교환 (`kccl_alltoall`)
 
 ```
-초기화:
-  recvbuf[rank * chunk] = sendbuf[rank * chunk]  (자신의 청크)
+진입:
+  count == 0 이면 바로 성공
+  모든 rank의 윈도가 nranks * chunk 이상인지 확인 (모든 윈도 크기를 아는 rank는
+    부족하면 함께 실패. 자기 윈도를 등록하지 않은 rank는 자기 크기를 확인하지 못하고,
+    peer가 실패하면 timeout으로 끝난다)
+  GPU에서 recvbuf 가 윈도가 아니면 KCCL_ERR_NOT_SUPPORTED
+  barrier  (peer가 이전 집합통신에서 아직 윈도를 읽고 있을 수 있음)
 
-Phase 1 - 동시 전송:
+전송:
   for step in 1..N-1:
     peer = (rank + step) % N
-    put: sendbuf[peer * chunk] → peer.recvbuf[rank * chunk]
-         (peer에게 보낼 청크를 peer의 recvbuf 내 rank 위치에 PUT)
-    signal(peer)
+    put: sendbuf[peer * chunk] → peer.window[rank * chunk]
+    signal(peer)            (플러그인이 지원하면 signal_post: put 완료를 기다리지 않고 발행)
+    step == 1 이면 자기 청크 복사: sendbuf[rank] → recvbuf[rank]  (호출 스레드, 전송과 겹침)
+    pairwise 모드면 wait(rank - step)
 
-Phase 2 - 순차 수신 대기:
-  for step in 1..N-1:
-    peer = (rank + step) % N
-    recv_counter++
-    wait(peer, recv_counter)
+  signal_post를 쓴 경우 발행한 peer마다 flush  (반환 후 sendbuf를 읽지 않도록)
+
+수신:
+  아직 기다리지 않은 peer 마다 wait  (pairwise 모드에서는 이미 모두 기다림)
+  recvbuf 가 윈도가 아니면 peer 청크를 윈도에서 recvbuf 로 복사
 ```
+
+**pairwise 모드**: 3 rank 이상이고 플러그인이 signal을 post하며 청크가
+`KCCL_ALLTOALL_PAIRWISE_MIN`(기본 1 MiB) 이상이면, step마다 한 peer에서만 받도록
+`rank - step`의 signal을 기다린 뒤 다음 step으로 넘어간다. 한 포트에 여러 송신자가
+몰리는 incast를 피하지만, 임계값 근처 크기에서는 10% 정도 느려질 수 있다. `0`이면 끈다.
 
 **사용 프리미티브 요약**:
 ```
-put    : 각 peer에 해당 청크 전달 (모두 동시 발행)
-signal : 각 peer에 전송 완료 알림 (모두 동시 발행)
-wait   : 각 peer로부터 수신 완료 대기 (순차)
+put         : 각 peer에 해당 청크 전달
+signal      : 각 peer에 전송 완료 알림 (가능하면 signal_post)
+flush       : signal_post로 발행한 peer마다 한 번
+wait        : 각 peer로부터 수신 완료 대기
 ```
 
 ---

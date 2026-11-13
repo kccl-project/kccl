@@ -6,13 +6,19 @@
  *   - on two ranks, a large kccl_reduce followed by a small kccl_alltoall
  *     into the same window, checking both the reduce result at the root and
  *     the alltoall result on every rank;
- *   - back-to-back kccl_alltoall calls with per-call inputs.
+ *   - back-to-back kccl_alltoall calls with per-call inputs, with small chunks
+ *     and with 1 MiB chunks;
+ *   - count 0, which must succeed, and a window smaller than nranks * count
+ *     or a count whose size overflows, which every rank must reject, each
+ *     followed by a regular call;
+ *   - a recvbuf outside the registered window.
  * One rank, a different one each call, enters late, and one reads its
  * result late.
  */
 
 #define _GNU_SOURCE
 #include <pthread.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,6 +31,7 @@ extern kccl_plugin_ops_t* kccl_plugin_register(void);
 #define MAX_RANKS    8
 #define REDUCE_COUNT ((1 << 20) + 3)
 #define A2A_COUNT    7
+#define BIG_COUNT    (1 << 18)
 #define ITERS        12
 
 static int g_nranks;
@@ -53,23 +60,29 @@ static float a2a_val(int s, int d, int call, size_t i) {
     return (float)(s * 1000 + d * 10 + (call + (int)i) % 7);
 }
 
-static int check_a2a(const float* win, int n, int rank, int call) {
+static void fill_a2a(float* send, int n, int rank, int call, size_t cnt) {
+    for (int d = 0; d < n; d++)
+        for (size_t i = 0; i < cnt; i++) send[(size_t)d * cnt + i] = a2a_val(rank, d, call, i);
+}
+
+static int check_a2a(const float* win, int n, int rank, int call, size_t cnt) {
     for (int s = 0; s < n; s++)
-        for (size_t i = 0; i < A2A_COUNT; i++)
-            if (win[(size_t)s * A2A_COUNT + i] != a2a_val(s, rank, call, i)) return 0;
+        for (size_t i = 0; i < cnt; i++)
+            if (win[(size_t)s * cnt + i] != a2a_val(s, rank, call, i)) return 0;
     return 1;
 }
 
 static void* rank_main(void* arg) {
     const int rank = (int)(long)arg;
     const int n = g_nranks;
-    const size_t win_count = REDUCE_COUNT;
+    const size_t win_count = (size_t)n * BIG_COUNT > REDUCE_COUNT ? (size_t)n * BIG_COUNT
+                                                                   : REDUCE_COUNT;
 
     kccl_config_t cfg = { .device_type = KCCL_DEVICE_CPU,
                           .max_buffer_size = 64u << 20 };
     kccl_comm_t comm;
     float* win  = malloc(win_count * sizeof(float));
-    float* send = malloc(win_count * sizeof(float));
+    float* send = malloc((win_count + (size_t)n) * sizeof(float));
     float* res  = malloc(win_count * sizeof(float));
     if (!win || !send || !res ||
         kccl_comm_create(&comm, n, rank, kccl_plugin_register(), &cfg) != KCCL_SUCCESS ||
@@ -92,12 +105,10 @@ static void* rank_main(void* arg) {
             memcpy(res, win, REDUCE_COUNT * sizeof(float));
         }
 
-        for (int d = 0; d < n; d++)
-            for (size_t i = 0; i < A2A_COUNT; i++)
-                send[(size_t)d * A2A_COUNT + i] = a2a_val(rank, d, call, i);
+        fill_a2a(send, n, rank, call, A2A_COUNT);
         if (kccl_alltoall(send, win, A2A_COUNT, KCCL_DTYPE_FLOAT32, comm, NULL) != KCCL_SUCCESS)
             fail(n, rank, "alltoall error", call);
-        if (!check_a2a(win, n, rank, call)) fail(n, rank, "alltoall after reduce", call);
+        if (!check_a2a(win, n, rank, call, A2A_COUNT)) fail(n, rank, "alltoall after reduce", call);
 
         if (rank == root)
             for (size_t i = 0; i < REDUCE_COUNT; i++)
@@ -107,16 +118,33 @@ static void* rank_main(void* arg) {
                 }
     }
 
-    for (int call = ITERS; call < 4 * ITERS; call++) {
-        for (int d = 0; d < n; d++)
-            for (size_t i = 0; i < A2A_COUNT; i++)
-                send[(size_t)d * A2A_COUNT + i] = a2a_val(rank, d, call, i);
+    for (int call = ITERS; call < 5 * ITERS; call++) {
+        const size_t cnt = call < 4 * ITERS ? A2A_COUNT : BIG_COUNT;
+        fill_a2a(send, n, rank, call, cnt);
         if (rank == call % n) usleep(500);
-        if (kccl_alltoall(send, win, A2A_COUNT, KCCL_DTYPE_FLOAT32, comm, NULL) != KCCL_SUCCESS)
+        if (kccl_alltoall(send, win, cnt, KCCL_DTYPE_FLOAT32, comm, NULL) != KCCL_SUCCESS)
             fail(n, rank, "alltoall error", call);
         if (rank == (call + 1) % n) usleep(500);
-        if (!check_a2a(win, n, rank, call)) fail(n, rank, "back-to-back alltoall", call);
+        if (!check_a2a(win, n, rank, call, cnt)) fail(n, rank, "back-to-back alltoall", call);
     }
+
+    const int last = 5 * ITERS;
+    if (kccl_alltoall(send, win, 0, KCCL_DTYPE_FLOAT32, comm, NULL) != KCCL_SUCCESS)
+        fail(n, rank, "count 0", last);
+    if (kccl_alltoall(send, win, win_count / (size_t)n + 1, KCCL_DTYPE_FLOAT32, comm,
+                      NULL) != KCCL_ERR_INVALID_ARGUMENT)
+        fail(n, rank, "undersized window accepted", last);
+    if (kccl_alltoall(send, win, SIZE_MAX / 4 + 1, KCCL_DTYPE_FLOAT32, comm,
+                      NULL) != KCCL_ERR_INVALID_ARGUMENT)
+        fail(n, rank, "overflowing count accepted", last);
+    fill_a2a(send, n, rank, last, A2A_COUNT);
+    if (kccl_alltoall(send, win, A2A_COUNT, KCCL_DTYPE_FLOAT32, comm, NULL) != KCCL_SUCCESS ||
+        !check_a2a(win, n, rank, last, A2A_COUNT))
+        fail(n, rank, "alltoall after count 0 and undersized window", last);
+    fill_a2a(send, n, rank, last + 1, A2A_COUNT);
+    if (kccl_alltoall(send, res, A2A_COUNT, KCCL_DTYPE_FLOAT32, comm, NULL) != KCCL_SUCCESS ||
+        !check_a2a(res, n, rank, last + 1, A2A_COUNT))
+        fail(n, rank, "alltoall into a recvbuf outside the window", last + 1);
     pthread_barrier_wait(&g_bar);
 
     kccl_comm_destroy(comm);

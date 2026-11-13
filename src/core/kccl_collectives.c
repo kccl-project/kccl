@@ -3516,6 +3516,29 @@ kccl_result_t kccl_reduce(
 /* ─────────────────────────────────────────────────────────────────────────
  * kccl_alltoall  (pairwise exchange)
  * ───────────────────────────────────────────────────────────────────────── */
+/* Chunks of at least this many bytes go to one peer per step on three or
+ * more ranks, where signals are posted.  KCCL_ALLTOALL_PAIRWISE_MIN
+ * overrides it; 0 never paces. */
+#define KCCL_ALLTOALL_PAIRWISE_DEFAULT (1u << 20)
+
+static size_t alltoall_pairwise_min(void)
+{
+    static long long cached = -2;
+    long long v = env_override("KCCL_ALLTOALL_PAIRWISE_MIN", &cached);
+    return v >= 0 ? (size_t)v : (size_t)KCCL_ALLTOALL_PAIRWISE_DEFAULT;
+}
+
+/* On the calling thread: host threads here slow the caller's next write of
+ * sendbuf by more than they save. */
+static kccl_result_t own_copy(kccl_comm_impl_t* comm, void* dst, const void* src,
+                              size_t bytes)
+{
+    if (comm->device_type == KCCL_DEVICE_GPU && comm->ops->mem_copy)
+        return comm->ops->mem_copy(dst, src, bytes);
+    memmove(dst, src, bytes);
+    return KCCL_SUCCESS;
+}
+
 kccl_result_t kccl_alltoall(
     const void* sendbuf, void* recvbuf,
     size_t count, kccl_dtype_t dtype,
@@ -3524,41 +3547,92 @@ kccl_result_t kccl_alltoall(
     kccl_comm_impl_t* comm = C(comm_h);
     const int    rank   = comm->rank;
     const int    nranks = comm->nranks;
-    const size_t chunk  = count * kccl_dtype_size(dtype);
+    const size_t esize  = kccl_dtype_size(dtype);
     kccl_result_t ret   = KCCL_SUCCESS;
 
-    /* Own data: recvbuf[rank] = sendbuf[rank] */
-    memcpy((char*)recvbuf + (size_t)rank * chunk,
-           (const char*)sendbuf + (size_t)rank * chunk, chunk);
+    if (count == 0) return KCCL_SUCCESS;
+    if (esize == 0 || count > SIZE_MAX / esize / (size_t)nranks)
+        return KCCL_ERR_INVALID_ARGUMENT;
+    const size_t chunk = count * esize;
 
-    if (nranks == 1) return KCCL_SUCCESS;
+    char*       own_dst = (char*)recvbuf + (size_t)rank * chunk;
+    const char* own_src = (const char*)sendbuf + (size_t)rank * chunk;
+    if (nranks == 1) return own_copy(comm, own_dst, own_src, chunk);
+    /* Moving peers' blocks out of the window is host-side only. */
+    char* const win = comm->own_buf;
+    if (comm->device_type == KCCL_DEVICE_GPU && win && (char*)recvbuf != win)
+        return KCCL_ERR_NOT_SUPPORTED;
+
+    /* Ranks that know every window size reject together, before any peer
+     * is signalled.  A rank that did not register its own window cannot
+     * check it and is left to time out if its peers reject. */
+    const size_t need = (size_t)nranks * chunk;
+    for (int p = 0; p < nranks; p++) {
+        if (p == rank && !comm->own_buf) continue;
+        const size_t have = p == rank ? comm->own_buf_size
+                          : comm->peer_bufs[p] ? comm->peer_buf_sizes[p] : 0;
+        if (have < need) {
+            fprintf(stderr, "[KCCL] alltoall: rank %d registered %zu bytes; every "
+                            "rank's receive buffer must hold nranks * count elements "
+                            "(%zu bytes)\n", p, have, need);
+            return KCCL_ERR_INVALID_ARGUMENT;
+        }
+    }
 
     /* Entry barrier: every PUT lands in a peer's receive buffer, which the
      * peer may still be reading from its previous collective. */
     ret = comm_barrier(comm, stream);
     if (ret != KCCL_SUCCESS) return ret;
 
-    /* Send to all peers simultaneously, then wait for all */
+    /* Post the puts and their signals, copy the own block while they are in
+     * flight, then flush.  Without posted signals, signal() may wait for
+     * the puts before the copy starts.  Pairwise steps keep a port from
+     * receiving from several senders at once. */
+    const int    posted = comm->device_type != KCCL_DEVICE_GPU && comm->ext;
+    const size_t pw_min = alltoall_pairwise_min();
+    const int pairwise  = posted && nranks > 2 && pw_min > 0 && chunk >= pw_min;
+    int issued = 0, waited = 0;
     for (int step = 1; step < nranks; step++) {
         int peer = (rank + step) % nranks;
-        if (!comm->peer_bufs[peer]) {
-            fprintf(stderr, "[KCCL] alltoall: peer_bufs[%d] not set.\n", peer);
-            return KCCL_ERR_INVALID_ARGUMENT;
-        }
         /* PUT sendbuf[peer] → peer.recvbuf[rank] */
         kccl_buffer_t lb = { .ptr=(char*)sendbuf + (size_t)peer * chunk,
                              .size=chunk, .dtype=dtype, .count=count };
         kccl_buffer_t rb = { .ptr=(char*)comm->peer_bufs[peer] + (size_t)rank * chunk,
                              .size=chunk, .dtype=dtype, .count=count };
+        issued = step;
         ret = comm->ops->put(comm->channels[peer], peer, &lb, &rb, chunk, stream);
-        if (ret != KCCL_SUCCESS) return ret;
-        ret = comm->ops->signal(comm->channels[peer], peer,
-                                comm->semaphores[peer], stream);
-        if (ret != KCCL_SUCCESS) return ret;
+        if (ret != KCCL_SUCCESS) goto flush;
+        ret = posted ? comm->ext->signal_post(comm->channels[peer], peer,
+                                              comm->semaphores[peer], stream)
+                     : comm->ops->signal(comm->channels[peer], peer,
+                                         comm->semaphores[peer], stream);
+        if (ret != KCCL_SUCCESS) goto flush;
+        if (step == 1) {
+            ret = own_copy(comm, own_dst, own_src, chunk);
+            if (ret != KCCL_SUCCESS) goto flush;
+        }
+        if (pairwise) {
+            int src = (rank - step + nranks) % nranks;
+            comm->recv_counters[src]++;
+            waited = step;
+            ret = comm->ops->wait(comm->channels[src], src, comm->semaphores[rank],
+                                  comm->recv_counters[src], KCCL_WAIT_TIMEOUT_US, stream);
+            if (ret != KCCL_SUCCESS) goto flush;
+        }
     }
 
-    /* Wait for all incoming */
-    for (int step = 1; step < nranks; step++) {
+flush:
+    /* Nothing may still read sendbuf after we return. */
+    for (int step = 1; posted && step <= issued; step++) {
+        int peer = (rank + step) % nranks;
+        kccl_result_t fr = comm->ext->flush(comm->channels[peer], peer);
+        if (ret == KCCL_SUCCESS) ret = fr;
+    }
+    if (ret != KCCL_SUCCESS) return ret;
+
+    /* Wait for the peers not waited on above.  A pairwise pass waits on
+     * every peer, so waited is then nranks - 1 and this loop is empty. */
+    for (int step = waited + 1; step < nranks; step++) {
         int peer = (rank + step) % nranks;
         comm->recv_counters[peer]++;
         ret = comm->ops->wait(comm->channels[peer], peer,
@@ -3567,6 +3641,12 @@ kccl_result_t kccl_alltoall(
         if (ret != KCCL_SUCCESS) return ret;
     }
 
+    /* Peers' blocks land in our window; move them to a separate recvbuf. */
+    if (win && (char*)recvbuf != win) {
+        memcpy(recvbuf, win, (size_t)rank * chunk);
+        memcpy(own_dst + chunk, win + (size_t)(rank + 1) * chunk,
+               (size_t)(nranks - 1 - rank) * chunk);
+    }
     return KCCL_SUCCESS;
 }
 
