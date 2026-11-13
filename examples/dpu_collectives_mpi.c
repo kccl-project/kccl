@@ -10,7 +10,10 @@
  * Run (one rank per host, each with its own device):
  *   mpirun -np 2 -H hostA,hostB -x KCCL_DPU_IB_DEV=<dev> ./dpu_collectives_mpi
  *
- * Arguments: [max_bytes=67108864] [iters=20]
+ * Arguments: [max_bytes=67108864] [iters=20] [inplace=0|1]
+ *
+ * The timed AllReduce runs out of place (sendbuf -> window) by default;
+ * inplace=1 times it in the window, where host memory bandwidth limits it.
  */
 
 #include <math.h>
@@ -63,6 +66,7 @@ int main(int argc, char** argv) {
     MPI_Comm_size(MPI_COMM_WORLD, &g_nranks);
     size_t max_bytes = argc > 1 ? strtoull(argv[1], NULL, 0) : (64u << 20);
     int    iters     = argc > 2 ? atoi(argv[2]) : 20;
+    const int inplace = argc > 3 && atoi(argv[3]) != 0;
     const int n = g_nranks;
 
     CHECK(kccl_dpu_init(NULL));
@@ -75,11 +79,14 @@ int main(int argc, char** argv) {
     kccl_comm_t comm;
     CHECK(kccl_comm_create(&comm, n, g_rank, ops, &cfg));
     float* win  = page_alloc(win_bytes);
-    float* send = malloc(win_bytes);
+    float* send = page_alloc(win_bytes);
     float* out  = malloc(max_bytes);
     if (!win || !send || !out) MPI_Abort(MPI_COMM_WORLD, 1);
     memset(win, 0, win_bytes);
     CHECK(kccl_dpu_bootstrap(comm, win, win_bytes, mpi_allgather, NULL));
+    /* Registered, puts read sendbuf directly instead of through staging. */
+    kccl_memory_t send_mh;
+    CHECK(kccl_mem_register(&send_mh, send, win_bytes, KCCL_MEM_HOST, comm));
 
     int fails = 0;
     for (size_t bytes = 1024; bytes <= max_bytes; bytes *= 2) {
@@ -93,6 +100,14 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < cnt && ok; i++)
             ok = win[i] == (float)(n * (n + 1) / 2 + n * (int)(i % 7));
         fails += !report("allreduce", bytes, ok);
+
+        /* AllReduce SUM, sendbuf -> window */
+        for (size_t i = 0; i < cnt; i++) send[i] = (float)(g_rank + 2 + i % 5);
+        CHECK(kccl_allreduce(send, win, cnt, KCCL_DTYPE_FLOAT32, KCCL_REDUCE_SUM, comm, NULL));
+        ok = 1;
+        for (size_t i = 0; i < cnt && ok; i++)
+            ok = win[i] == (float)(n * (n + 3) / 2 + n * (int)(i % 5));
+        fails += !report("allreduce oop", bytes, ok);
 
         /* AllGather: rank r's block holds r */
         for (size_t i = 0; i < cnt; i++) send[i] = (float)g_rank;
@@ -138,7 +153,8 @@ int main(int argc, char** argv) {
     }
 
     if (g_rank == 0)
-        printf("\n%12s %10s %10s %10s   %10s %10s %10s\n", "bytes",
+        printf("\nAllReduce %s\n%12s %10s %10s %10s   %10s %10s %10s\n",
+               inplace ? "in place" : "out of place", "bytes",
                "AR us", "AR algbw", "AR busbw", "AG us", "AG algbw", "AG busbw");
     for (size_t bytes = 1024; bytes <= max_bytes; bytes *= 2) {
         const size_t cnt = bytes / sizeof(float);
@@ -148,7 +164,8 @@ int main(int argc, char** argv) {
                 /* kccl_barrier releases the ranks within microseconds; MPI's
                  * TCP barrier does not, and the skew would land in t. */
                 if (it == 0) { CHECK(kccl_barrier(comm, NULL)); t[c] = now_us(); }
-                if (c == 0) CHECK(kccl_allreduce(win, win, cnt, KCCL_DTYPE_FLOAT32, KCCL_REDUCE_SUM, comm, NULL));
+                if (c == 0) CHECK(kccl_allreduce(inplace ? win : send, win, cnt, KCCL_DTYPE_FLOAT32,
+                                                 KCCL_REDUCE_SUM, comm, NULL));
                 else        CHECK(kccl_allgather(send, win, cnt, KCCL_DTYPE_FLOAT32, comm, NULL));
             }
             t[c] = (now_us() - t[c]) / iters;
@@ -162,6 +179,7 @@ int main(int argc, char** argv) {
     }
 
     if (g_rank == 0) printf("\n%s (%d rank%s)\n", fails ? "FAILED" : "PASSED", n, n > 1 ? "s" : "");
+    kccl_mem_deregister(send_mh);
     kccl_comm_destroy(comm);
     kccl_dpu_finalize();
     free(win); free(send); free(out);
