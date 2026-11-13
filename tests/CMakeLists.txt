@@ -66,6 +66,18 @@ target_include_directories(test_allreduce_nranks PRIVATE ${CMAKE_SOURCE_DIR}/inc
 add_test(NAME test_allreduce_nranks COMMAND test_allreduce_nranks)
 set_tests_properties(test_allreduce_nranks PROPERTIES TIMEOUT 120)
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Test: CPU puts split over the communicator's host threads (2 pthread ranks)
+# ─────────────────────────────────────────────────────────────────────────────
+add_executable(test_cpu_put_pool test_cpu_put_pool.c)
+target_link_libraries(test_cpu_put_pool PRIVATE kccl kccl_plugin_cpu Threads::Threads)
+target_include_directories(test_cpu_put_pool PRIVATE ${CMAKE_SOURCE_DIR}/include)
+add_test(NAME test_cpu_put_pool COMMAND test_cpu_put_pool)
+set_tests_properties(test_cpu_put_pool PROPERTIES TIMEOUT 120)
+add_test(NAME test_cpu_put_pool_1thread COMMAND test_cpu_put_pool)
+set_tests_properties(test_cpu_put_pool_1thread PROPERTIES TIMEOUT 120
+                     ENVIRONMENT "KCCL_HOST_THREADS=0")
+
 if(TARGET kccl_plugin_dpu)
     add_executable(test_allreduce_hier_dpu test_allreduce_hier_dpu.c)
     target_link_libraries(test_allreduce_hier_dpu PRIVATE kccl kccl_plugin_dpu Threads::Threads)

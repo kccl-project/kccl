@@ -47,11 +47,13 @@ static inline void cpu_relax(void) {
 
 /* Part `part` of `parts` over [0, n), on `align`-element boundaries. */
 static void run_part(kccl_host_pool_t* p, int part, int parts) {
-    const size_t blocks = (p->n + p->align - 1) / p->align;
-    const size_t lo = blocks * (size_t)part / (size_t)parts * p->align;
-    size_t hi = blocks * (size_t)(part + 1) / (size_t)parts * p->align;
-    if (hi > p->n) hi = p->n;
-    if (lo < hi) p->fn(p->arg, lo, hi);
+    const size_t blocks = p->n / p->align + (p->n % p->align != 0);
+    const size_t q = blocks / (size_t)parts, r = blocks % (size_t)parts;
+    const size_t b0 = q * (size_t)part + ((size_t)part < r ? (size_t)part : r);
+    const size_t b1 = b0 + q + ((size_t)part < r);
+    const size_t lo = b0 * p->align;
+    const size_t hi = b1 >= blocks ? p->n : b1 * p->align;
+    if (b0 < b1) p->fn(p->arg, lo, hi);
 }
 
 static void* worker_main(void* a) {

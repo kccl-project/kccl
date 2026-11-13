@@ -133,13 +133,36 @@ static kccl_result_t check_host_reduce_dtype(const kccl_comm_impl_t* comm,
 /* Host reduces and copies smaller than this stay on the calling thread. */
 #define KCCL_HOST_PAR_MIN (256u << 10)
 
-static kccl_host_pool_t* host_pool(kccl_comm_impl_t* comm) {
+/* A pool takes one job at a time, so a caller that finds it busy runs fn
+ * itself. */
+static void host_run(kccl_comm_impl_t* comm, kccl_host_pool_fn fn, void* arg,
+                     size_t n, size_t align)
+{
+    if (pthread_mutex_trylock(&comm->host_pool_lock) != 0) {
+        fn(arg, 0, n);
+        return;
+    }
     if (!comm->host_pool_tried) {
         comm->host_pool_tried = 1;
+        comm->host_pool_pid = getpid();
         comm->host_pool = kccl_host_pool_create(
             kccl_host_pool_threads(comm->cfg.num_threads));
     }
-    return comm->host_pool;
+    /* After fork() the workers exist only in the parent. */
+    if (comm->host_pool_pid != getpid())
+        fn(arg, 0, n);
+    else
+        kccl_host_pool_run(comm->host_pool, fn, arg, n, align);
+    pthread_mutex_unlock(&comm->host_pool_lock);
+}
+
+kccl_result_t kccl_comm_host_run(kccl_comm_t comm_h, kccl_host_fn fn, void* arg,
+                                 size_t n, size_t align)
+{
+    kccl_comm_impl_t* comm = (kccl_comm_impl_t*)comm_h;
+    if (!comm || !fn) return KCCL_ERR_INVALID_ARGUMENT;
+    if (n) host_run(comm, fn, arg, n, align);
+    return KCCL_SUCCESS;
 }
 
 typedef struct {
@@ -171,8 +194,8 @@ static void host_reduce(kccl_comm_impl_t* comm, void* dst, const void* src,
         return;
     }
     host_job_t j = { dst, src, elem_size, dtype, op };
-    kccl_host_pool_run(host_pool(comm), host_reduce_part, &j, count,
-                       elem_size < 64 ? 64 / elem_size : 1);
+    host_run(comm, host_reduce_part, &j, count,
+             elem_size < 64 ? 64 / elem_size : 1);
 }
 
 static void host_copy(kccl_comm_impl_t* comm, void* dst, const void* src,
@@ -183,7 +206,7 @@ static void host_copy(kccl_comm_impl_t* comm, void* dst, const void* src,
         return;
     }
     host_job_t j = { dst, src, 1, KCCL_DTYPE_INT8, KCCL_REDUCE_SUM };
-    kccl_host_pool_run(host_pool(comm), host_copy_part, &j, bytes, 64);
+    host_run(comm, host_copy_part, &j, bytes, 64);
 }
 
 /* Dissemination barrier: round k signals rank + 2^k and waits for rank - 2^k.
