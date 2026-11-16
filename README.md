@@ -38,7 +38,9 @@ Library"* (IEEE Computer Architecture Letters, 2026, early access, doi:10.1109/L
 plugins, the micro-benchmarks and the measurement scripts used for the
 evaluation are all in this repository, including the vLLM all-reduce
 backend used for the end-to-end inference experiment (see
-[vLLM integration](#vllm-integration)).
+[vLLM integration](#vllm-integration)). The release that
+reproduces the paper's results is tagged `cal2026`; `main` has changed since.
+To reproduce the paper, follow [reproduce/cal2026](reproduce/cal2026/README.md).
 
 For contribution instructions, see [CONTRIBUTING.md](CONTRIBUTING.md).
 

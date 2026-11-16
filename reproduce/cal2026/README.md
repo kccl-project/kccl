@@ -9,6 +9,20 @@ The paper calls the library HACCL; it is the KCCL library in this repository.
 Plots and CSV columns keep the paper's labels ("HACCL (CPU plugin)",
 "HACCL (GPU plugin)", `haccl_bus_gbps`).
 
+**Reproduce from the `cal2026` tag.** The recorded run below, which
+reproduces the paper's numbers, used the code of the first public release.
+That code is tagged `cal2026`. Later commits on `main` change the library;
+for example, a CPU-plugin change (#29) adds about 0.4 ns to a 1 KB put.
+Check out the tag before building:
+
+```bash
+git checkout cal2026
+```
+
+The 1 KB rows of Table II time operations of 5-8 ns, so their percentage
+can move by tens of percent between runs of the same build. Compare those
+rows in nanoseconds.
+
 It contains:
 
 | Path | Contents |
