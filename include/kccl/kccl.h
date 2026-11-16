@@ -123,6 +123,22 @@ kccl_result_t kccl_comm_set_rank_device(kccl_comm_t comm, int rank, int device_i
 /* The matching query, kccl_comm_get_rank_device(), is declared in
  * kccl_primitives.h — plugins need it and include only that header. */
 
+/* Processes elements [lo, hi) of the job described by arg. */
+typedef void (*kccl_host_fn)(void* arg, size_t lo, size_t hi);
+
+/**
+ * Run fn over [0, n) on the communicator's host threads, the caller included,
+ * in parts of whole multiples of `align` elements (0 means 1).  Returns when
+ * every part is done.
+ *
+ * These are the threads the collectives reduce and copy with, sized by
+ * KCCL_HOST_THREADS or cfg->num_threads and started on first use; with one
+ * thread, or when another thread is using them, fn runs on the caller.
+ * Plugins get the communicator from channel_create().
+ */
+kccl_result_t kccl_comm_host_run(kccl_comm_t comm, kccl_host_fn fn, void* arg,
+                                 size_t n, size_t align);
+
 /* =========================================================================
  * Stream (execution queue) management
  * ========================================================================= */

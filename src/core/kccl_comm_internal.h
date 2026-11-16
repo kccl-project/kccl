@@ -20,6 +20,7 @@
 
 #include "kccl/kccl.h"
 #include <pthread.h>
+#include <sys/types.h>
 
 typedef struct kccl_comm_s {
     int                rank;
@@ -80,9 +81,11 @@ typedef struct kccl_comm_s {
     /* Optional plugin extensions (kccl_plugin_ext_t), NULL if none. */
     const kccl_plugin_ext_t* ext;
 
-    /* Host reduce/copy threads, started on first large host reduce. */
+    /* Host reduce/copy threads, started on first use (kccl_comm_host_run). */
     struct kccl_host_pool* host_pool;
     int                host_pool_tried;
+    pid_t              host_pool_pid;    /* process that started the pool */
+    pthread_mutex_t    host_pool_lock;   /* held by the thread driving it */
 
     pthread_mutex_t    lock;
 } kccl_comm_impl_t;

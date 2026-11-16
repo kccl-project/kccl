@@ -29,8 +29,7 @@
 #include <unistd.h>
 #include <stdatomic.h>
 
-#include "kccl/kccl_primitives.h"
-#include "kccl/kccl_types.h"
+#include "kccl/kccl.h"
 
 /* =========================================================================
  * Internal types
@@ -55,6 +54,7 @@ typedef struct kccl_memory_s {
 } cpu_memory_t;
 
 typedef struct kccl_channel_s {
+    kccl_comm_t comm;   /* NULL for direct primitive use */
     int     peer_rank;
     int     local_rank;
     /* Pointer into peer's shared memory (intra-node) */
@@ -228,6 +228,7 @@ static kccl_result_t cpu_channel_create(kccl_channel_t* ch_out,
     (void)transport;
     cpu_channel_t* ch = calloc(1, sizeof(cpu_channel_t));
     if (!ch) return KCCL_ERR_OUT_OF_MEMORY;
+    ch->comm         = comm;
     ch->peer_rank    = peer_rank;
     /* signal() credits the sender's slot in the peer's semaphore, but the
      * primitive only receives the destination — so remember who we are. */
@@ -356,6 +357,19 @@ static kccl_result_t cpu_sem_open_ipc(kccl_semaphore_t* sem_out,
  * ─────────────────────────────────────────────────────────────────────────
  * ========================================================================= */
 
+/* Puts this large are split over the communicator's host threads. */
+#define CPU_PUT_PAR_MIN (1u << 20)
+
+typedef struct {
+    char*       dst;
+    const char* src;
+} cpu_copy_job_t;
+
+static void cpu_copy_part(void* arg, size_t lo, size_t hi) {
+    const cpu_copy_job_t* j = arg;
+    memcpy(j->dst + lo, j->src + lo, hi - lo);
+}
+
 /**
  * PUT: write local_buf → remote_buf on dst_rank
  * CPU: memcpy (intra-node) or MPI_Send (inter-node fallback)
@@ -366,13 +380,17 @@ static kccl_result_t cpu_put(kccl_channel_t channel,
                                kccl_buffer_t* remote_buf,
                                size_t size,
                                kccl_stream_t stream) {
-    (void)channel; (void)dst_rank; (void)remote_buf; (void)stream;
+    (void)dst_rank; (void)stream;
     if (!local_buf || !local_buf->ptr || size == 0)
         return KCCL_ERR_INVALID_ARGUMENT;
 
     /* Intra-process: direct memcpy to remote_buf->ptr if available */
     if (remote_buf && remote_buf->ptr && remote_buf->ptr != local_buf->ptr) {
-        memcpy(remote_buf->ptr, local_buf->ptr, size);
+        const cpu_channel_t* c = (const cpu_channel_t*)channel;
+        cpu_copy_job_t j = { remote_buf->ptr, local_buf->ptr };
+        if (size < CPU_PUT_PAR_MIN || !c || !c->comm ||
+            kccl_comm_host_run(c->comm, cpu_copy_part, &j, size, 64) != KCCL_SUCCESS)
+            memcpy(remote_buf->ptr, local_buf->ptr, size);
     }
     /* Inter-process / inter-node: handled by bootstrap transport layer */
     return KCCL_SUCCESS;

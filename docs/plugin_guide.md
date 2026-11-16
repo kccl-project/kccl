@@ -173,6 +173,11 @@ Ring AllReduce ReduceScatter/AllGather의 매 step에서 호출된다. 초당 �
 memcpy(remote_buf->ptr, local_buf->ptr, size);
 ```
 
+1 MiB 이상의 put은 `kccl_comm_host_run()`(`kccl.h`)으로 communicator의 host
+스레드에 나눠 복사한다. communicator는 `channel_create()`에서 받아 채널에 저장한다.
+스레드 수는 `KCCL_HOST_THREADS`(0 또는 1이면 호출 스레드에서 복사) 또는
+`num_threads`(0이면 기본값 4)를 따른다. 플러그인은 자체 스레드를 만들지 않는다.
+
 **가속기 플러그인 구현 방향:**
 ```c
 // 같은 노드 내 가속기 간: DMA 엔진 또는 peer-mapped memory write

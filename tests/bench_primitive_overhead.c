@@ -491,6 +491,8 @@ int main(int argc, char** argv)
     int iters_pp     = (argc > 2) ? atoi(argv[2]) : 200000;  /* pingpong RTT */
     if (argc > 3) g_core_a = atoi(argv[3]);
     if (argc > 4) g_core_b = atoi(argv[4]);
+    /* put must copy on one thread, like the memcpy it is compared with. */
+    setenv("KCCL_HOST_THREADS", "1", 1);
 
     printf("\n=== KCCL Primitive Dispatch Overhead Benchmark (CPU Plugin) ===\n\n");
     printf("  iters_small=%d  iters_pingpong=%d  pingpong_cores=%d,%d\n\n",

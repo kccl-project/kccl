@@ -14,6 +14,7 @@
 #include <dlfcn.h>
 #include <pthread.h>
 #include <errno.h>
+#include <unistd.h>
 
 #include "kccl/kccl.h"
 #include "kccl_comm_internal.h"
@@ -238,6 +239,7 @@ kccl_result_t kccl_comm_create(
     if (!comm->recv_counters) { free(comm); return KCCL_ERR_OUT_OF_MEMORY; }
 
     pthread_mutex_init(&comm->lock, NULL);
+    pthread_mutex_init(&comm->host_pool_lock, NULL);
 
     kccl_result_t r = ops->init(&comm->cfg);
     if (r != KCCL_SUCCESS) { free(comm); return r; }
@@ -364,10 +366,13 @@ kccl_result_t kccl_comm_destroy(kccl_comm_t comm_h) {
 
     if (comm->scratch_mem)
         ops->mem_free(comm->scratch_mem);
-    kccl_host_pool_destroy(comm->host_pool);
+    /* After fork() the workers belong to the parent; leave them alone. */
+    if (comm->host_pool_pid == getpid())
+        kccl_host_pool_destroy(comm->host_pool);
 
     ops->finalize();
     pthread_mutex_destroy(&comm->lock);
+    pthread_mutex_destroy(&comm->host_pool_lock);
     free(comm);
     return KCCL_SUCCESS;
 }

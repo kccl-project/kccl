@@ -96,7 +96,8 @@ stamp "=== start: STAGES=$STAGES  BUILD=$BUILD  CSV=$KCCL_CSV_DIR ==="
 
 for st in $STAGES; do case "$st" in
 tab2)   # Table II -- primitive dispatch overhead (5 runs each)
-    run tab2_cpu bash "$S/bench_primitive_overhead_avg.sh" "$BUILD" "$TAB2_RUNS"
+    # put vs memcpy compares one thread with one thread.
+    KCCL_HOST_THREADS=1 run tab2_cpu bash "$S/bench_primitive_overhead_avg.sh" "$BUILD" "$TAB2_RUNS"
     # Table II's inter-node rows isolate the dispatch: the GPU synchronisation
     # each put() performs is excluded on both sides (KCCL_IB_PUT_SYNC=0).  The
     # second run records the production configuration for reference.
