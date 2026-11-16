@@ -3510,6 +3510,11 @@ kccl_result_t kccl_alltoall(
 
     if (nranks == 1) return KCCL_SUCCESS;
 
+    /* Entry barrier: every PUT lands in a peer's receive buffer, which the
+     * peer may still be reading from its previous collective. */
+    ret = comm_barrier(comm, stream);
+    if (ret != KCCL_SUCCESS) return ret;
+
     /* Send to all peers simultaneously, then wait for all */
     for (int step = 1; step < nranks; step++) {
         int peer = (rank + step) % nranks;
