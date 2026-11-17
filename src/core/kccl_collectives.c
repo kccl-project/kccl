@@ -74,6 +74,34 @@
 
 static inline kccl_comm_impl_t* C(kccl_comm_t h) { return (kccl_comm_impl_t*)h; }
 
+/* Address of logical byte `off` of the buffer at `base`.  Linear unless the
+ * plugin lays its buffers out otherwise (kccl_plugin_ext_t::ptr_add), which
+ * is why every offset into a buffer a primitive will see goes through here
+ * rather than through pointer arithmetic. */
+static inline void* kptr(const kccl_comm_impl_t* comm, const void* base, size_t off) {
+    void* b = (void*)(uintptr_t)base;
+    return comm->ptr_add ? comm->ptr_add((kccl_comm_t)(uintptr_t)comm, b, off)
+                         : (void*)((char*)b + off);
+}
+
+/* Smallest multiple of the plugin's copy/reduce granule that holds `bytes`. */
+static inline size_t align_up(const kccl_comm_impl_t* comm, size_t bytes) {
+    return (bytes + comm->align - 1) / comm->align * comm->align;
+}
+
+/* Is `bytes` not a whole number of granules?  Always 0 when there is none. */
+static inline int misaligned(const kccl_comm_impl_t* comm, size_t bytes) {
+    return bytes % comm->align != 0;
+}
+
+/* Device memory the framework may reach only through the plugin.  The GPU
+ * plugin's communicators are device memory too, but keep their historical
+ * host fallbacks where the plugin leaves a hook NULL; a plugin that declares
+ * KCCL_PLUGIN_CAP_DEVICE_MEM gets an error there instead. */
+static inline int no_host_touch(const kccl_comm_impl_t* comm) {
+    return comm->device_mem && comm->device_type != KCCL_DEVICE_GPU;
+}
+
 static inline size_t _chunk_size(size_t total, size_t chunk_bytes, size_t offset) {
     if (offset >= total) return 0;
     return (offset + chunk_bytes <= total) ? chunk_bytes : total - offset;
@@ -112,12 +140,19 @@ static void cpu_local_reduce(void* dst, const void* src,
 #undef REDUCE_LOOP
 }
 
-/* Non-GPU comms reduce through cpu_local_reduce(), which has no FP16/BF16
- * path.  Reject those types before any peer is signalled. */
-static kccl_result_t check_host_reduce_dtype(const kccl_comm_impl_t* comm,
-                                             kccl_dtype_t dtype)
+/* Can this communicator reduce `dtype` with `op`?  Checked before any signal,
+ * so every rank rejects together.  GPU: every pair.  Device memory: the
+ * plugin's reduce_supported; AVG is refused, its scaling runs on the host.
+ * Host memory: cpu_local_reduce(), which has no FP16/BF16 path. */
+static kccl_result_t check_reduce_args(const kccl_comm_impl_t* comm,
+                                       kccl_dtype_t dtype, kccl_reduce_op_t op)
 {
     if (comm->device_type == KCCL_DEVICE_GPU) return KCCL_SUCCESS;
+    if (comm->device_mem) {
+        if (op == KCCL_REDUCE_AVG) return KCCL_ERR_NOT_SUPPORTED;
+        return comm->reduce_supported ? comm->reduce_supported(dtype, op)
+                                      : KCCL_SUCCESS;
+    }
     switch (dtype) {
         case KCCL_DTYPE_INT8:
         case KCCL_DTYPE_INT32:
@@ -276,9 +311,11 @@ static kccl_result_t comm_barrier(kccl_comm_impl_t* comm, kccl_stream_t stream)
  * Requires: comm->peer_bufs[send_to] != NULL */
 #define RING_PUT(send_to, local_base, remote_base, off, sz, dtype_)          \
     do {                                                                       \
-        kccl_buffer_t _lb = { .ptr=(char*)(local_base)+(off),  .size=(sz),    \
+        kccl_buffer_t _lb = { .ptr=kptr(comm, (local_base), (off)),           \
+                               .size=(sz),                                     \
                                .dtype=(dtype_), .count=(sz)/elem_size };       \
-        kccl_buffer_t _rb = { .ptr=(char*)(remote_base)+(off), .size=(sz),    \
+        kccl_buffer_t _rb = { .ptr=kptr(comm, (remote_base), (off)),          \
+                               .size=(sz),                                     \
                                .dtype=(dtype_), .count=(sz)/elem_size };       \
         ret = comm->ops->put(comm->channels[send_to], (send_to),               \
                              &_lb, &_rb, (sz), stream);                        \
@@ -290,9 +327,11 @@ static kccl_result_t comm_barrier(kccl_comm_impl_t* comm, kccl_stream_t stream)
  * chunk clear of the bytes the receiver still needs — see hier_use_2shot(). */
 #define RING_PUT_AT(send_to, local_base, loff, remote_base, roff, sz, dtype_)  \
     do {                                                                       \
-        kccl_buffer_t _lb = { .ptr=(char*)(local_base)+(loff),  .size=(sz),   \
+        kccl_buffer_t _lb = { .ptr=kptr(comm, (local_base), (loff)),          \
+                               .size=(sz),                                     \
                                .dtype=(dtype_), .count=(sz)/elem_size };       \
-        kccl_buffer_t _rb = { .ptr=(char*)(remote_base)+(roff), .size=(sz),   \
+        kccl_buffer_t _rb = { .ptr=kptr(comm, (remote_base), (roff)),         \
+                               .size=(sz),                                     \
                                .dtype=(dtype_), .count=(sz)/elem_size };       \
         ret = comm->ops->put(comm->channels[send_to], (send_to),               \
                              &_lb, &_rb, (sz), stream);                        \
@@ -460,9 +499,12 @@ static kccl_result_t kccl_allreduce_ring_phases(
     const size_t elem_size = kccl_dtype_size(dtype);
     const size_t total     = count * elem_size;
 
-    /* Chunk size: ceiling division so the last chunk may be smaller */
+    /* Chunk size: ceiling division so the last chunk may be smaller.  Rounded
+     * up to the plugin's granule, which can leave trailing chunks short or
+     * empty; total itself is a whole number of granules (the public entry
+     * points check), so every chunk boundary stays on one. */
     const size_t chunk_count = (count + nranks - 1) / nranks;
-    const size_t chunk_bytes = chunk_count * elem_size;
+    const size_t chunk_bytes = align_up(comm, chunk_count * elem_size);
 
     const int send_to   = (rank + 1) % nranks;
     const int recv_from = (rank - 1 + nranks) % nranks;
@@ -481,7 +523,7 @@ static kccl_result_t kccl_allreduce_ring_phases(
      * per call.  It dominates the large-message path: a pthread
      * microbenchmark of the same ring step sustains 12.8 GB/s at 64 MB where
      * a per-call allocation delivers 3.95. */
-    const int use_device_mem = (comm->device_type == KCCL_DEVICE_GPU);
+    const int use_device_mem = comm->device_mem;
     kccl_memory_t work_mem   = NULL;  /* non-NULL only on fallback device alloc */
     int   work_malloced      = 0;     /* set only on fallback host alloc */
     void* work = NULL;
@@ -591,7 +633,7 @@ static kccl_result_t kccl_allreduce_ring_phases(
                       ? 1 : (int)((chunk_bytes + piece - 1) / piece);
     /* Posted signals keep several pieces on the wire.  Puts posted so far
      * read their sources until the flush before returning. */
-    posted = !use_device_mem && nranks > 1 && comm->ext;
+    posted = !use_device_mem && nranks > 1 && comm->has_posted;
     int ag_started = 0;
 
     for (int step = 0; do_rs && step < nranks - 1; step++) {
@@ -701,10 +743,10 @@ static kccl_result_t kccl_allreduce_ring_phases(
          *   device in-place — work[recv_chunk]    += recvbuf[recv_chunk]
          *   host in-place   — recvbuf[recv_chunk] += work[recv_chunk]
          *   out-of-place    — recvbuf[recv_chunk] += sendbuf[recv_chunk] */
-        void*       red_dst = accum_in_work ? (void*)((char*)work + recv_off)
-                                            : (void*)((char*)recvbuf + recv_off);
-        const void* red_src = accum_in_work ? (const void*)((char*)recvbuf + recv_off)
-                                            : (const void*)(operand + recv_off);
+        void*       red_dst = accum_in_work ? kptr(comm, work, recv_off)
+                                            : kptr(comm, recvbuf, recv_off);
+        const void* red_src = accum_in_work ? kptr(comm, recvbuf, recv_off)
+                                            : kptr(comm, operand, recv_off);
 
         RP_T(t_red);
         if (recv_size && use_device_mem) {
@@ -735,11 +777,16 @@ static kccl_result_t kccl_allreduce_ring_phases(
         size_t my_size = _chunk_size(total, chunk_bytes, my_off);
         if (my_size > 0) {
             RP_T(t_tail);
-            if (use_device_mem)
-                comm->ops->mem_copy((char*)recvbuf + my_off, (char*)work + my_off, my_size);
-            else
+            if (use_device_mem) {
+                kccl_result_t cr = comm->ops->mem_copy(kptr(comm, recvbuf, my_off),
+                                                       kptr(comm, work, my_off), my_size);
+                /* The GPU path has always carried on past a failed copy. */
+                if (no_host_touch(comm)) ret = cr;
+            } else {
                 memcpy((char*)recvbuf + my_off, (char*)work + my_off, my_size);
+            }
             RP_ADD(tail, t_tail);
+            if (ret != KCCL_SUCCESS) goto cleanup;
         }
     }
 
@@ -1319,7 +1366,7 @@ static kccl_result_t oneshot_accumulate(kccl_comm_impl_t* comm,
                                         kccl_stream_t stream)
 {
     const size_t nbytes = nelem * kccl_dtype_size(dtype);
-    if (comm->device_type != KCCL_DEVICE_GPU) {
+    if (!comm->device_mem) {
         cpu_local_reduce(dst, src, nelem, dtype, op);
         return KCCL_SUCCESS;
     }
@@ -1381,16 +1428,26 @@ static kccl_result_t kccl_allreduce_oneshot(
         if (q == rank) continue;
         kccl_buffer_t lb = { .ptr   = (void*)(uintptr_t)sendbuf,
                              .size  = total, .dtype = dtype, .count = count };
-        kccl_buffer_t rb = { .ptr   = (char*)comm->peer_bufs[q]
-                                      + oneshot_inbox_off(nranks, rank),
+        kccl_buffer_t rb = { .ptr   = kptr(comm, comm->peer_bufs[q],
+                                           oneshot_inbox_off(nranks, rank)),
                              .size  = total, .dtype = dtype, .count = count };
         ret = comm->ops->put(comm->channels[q], q, &lb, &rb, total, stream);
         if (ret != KCCL_SUCCESS) return ret;
     }
 
+    /* Device memory: every rank sums in rank order, so per-op rounding
+     * (fp16/bf16) gives all ranks the same bits.  The accumulator starts as
+     * operand 0, so rank != 0 first parks its own operand in its inbox slot,
+     * which no peer writes.  The GPU path keeps its own-operand-first order. */
+    const int ordered = no_host_touch(comm) && rank != 0;
+
     /* Seed the accumulator with our own operand while the peer DMAs fly.
      * In-place needs no seed — recvbuf already holds our operand. */
-    if (!inplace) {
+    if (ordered) {
+        ret = oneshot_local_copy(comm, kptr(comm, recvbuf, oneshot_inbox_off(nranks, rank)),
+                                 sendbuf, total, dtype, stream);
+        if (ret != KCCL_SUCCESS) return ret;
+    } else if (!inplace) {
         ret = oneshot_local_copy(comm, recvbuf, sendbuf, total, dtype, stream);
         if (ret != KCCL_SUCCESS) return ret;
     }
@@ -1399,16 +1456,22 @@ static kccl_result_t kccl_allreduce_oneshot(
     ret = oneshot_round(comm, stream);
     if (ret != KCCL_SUCCESS) return ret;
 
+    if (ordered) {
+        ret = oneshot_local_copy(comm, recvbuf, kptr(comm, recvbuf, oneshot_inbox_off(nranks, 0)),
+                                 total, dtype, stream);
+        if (ret != KCCL_SUCCESS) return ret;
+    }
+
     /* ── Local reduction ─────────────────────────────────────────────────
      * N-1 accumulations into recvbuf, all on the caller's stream so they are
      * ordered behind the seed copy.  Kept as N-1 calls to the existing reduce
      * primitive rather than a fused multi-source kernel: a fused kernel would
      * be a new L1 plugin obligation for every backend, and at these sizes the
      * launches, not the arithmetic, are the cost either way. */
-    for (int q = 0; q < nranks; q++) {
-        if (q == rank) continue;
+    for (int q = ordered ? 1 : 0; q < nranks; q++) {
+        if (q == rank && !ordered) continue;
         ret = oneshot_accumulate(comm, recvbuf,
-                                 (char*)recvbuf + oneshot_inbox_off(nranks, q),
+                                 kptr(comm, recvbuf, oneshot_inbox_off(nranks, q)),
                                  count, dtype, op, stream);
         if (ret != KCCL_SUCCESS) return ret;
     }
@@ -1453,9 +1516,10 @@ static kccl_result_t kccl_allreduce_twoshot(
     const int    inplace   = (sendbuf == recvbuf);
 
     /* Slice q is [q*slice_bytes, ...), ceiling-divided so the last one may be
-     * short — and may be empty, which the loops below skip. */
+     * short — and may be empty, which the loops below skip.  Rounded up to the
+     * plugin's granule, like the ring's chunks. */
     const size_t slice_count = (count + (size_t)nranks - 1) / (size_t)nranks;
-    const size_t slice_bytes = slice_count * elem_size;
+    const size_t slice_bytes = align_up(comm, slice_count * elem_size);
     const size_t my_off      = (size_t)rank * slice_bytes;
     const size_t my_bytes    = _chunk_size(total, slice_bytes, my_off);
 
@@ -1473,11 +1537,11 @@ static kccl_result_t kccl_allreduce_twoshot(
         size_t off = (size_t)q * slice_bytes;
         size_t sz  = _chunk_size(total, slice_bytes, off);
         if (!sz) continue;
-        kccl_buffer_t lb = { .ptr   = (char*)(uintptr_t)sendbuf + off,
+        kccl_buffer_t lb = { .ptr   = kptr(comm, sendbuf, off),
                              .size  = sz, .dtype = dtype,
                              .count = sz / elem_size };
-        kccl_buffer_t rb = { .ptr   = (char*)comm->peer_bufs[q]
-                                      + oneshot_inbox_off(nranks, rank),
+        kccl_buffer_t rb = { .ptr   = kptr(comm, comm->peer_bufs[q],
+                                           oneshot_inbox_off(nranks, rank)),
                              .size  = sz, .dtype = dtype,
                              .count = sz / elem_size };
         ret = comm->ops->put(comm->channels[q], q, &lb, &rb, sz, stream);
@@ -1486,8 +1550,8 @@ static kccl_result_t kccl_allreduce_twoshot(
 
     /* Seed our own slice while the peer DMAs fly. */
     if (!inplace && my_bytes) {
-        ret = oneshot_local_copy(comm, (char*)recvbuf + my_off,
-                                 (const char*)sendbuf + my_off,
+        ret = oneshot_local_copy(comm, kptr(comm, recvbuf, my_off),
+                                 kptr(comm, sendbuf, my_off),
                                  my_bytes, dtype, stream);
         if (ret != KCCL_SUCCESS) return ret;
     }
@@ -1499,9 +1563,9 @@ static kccl_result_t kccl_allreduce_twoshot(
     if (my_bytes) {
         for (int q = 0; q < nranks; q++) {
             if (q == rank) continue;
-            ret = oneshot_accumulate(comm, (char*)recvbuf + my_off,
-                                     (char*)recvbuf
-                                       + oneshot_inbox_off(nranks, q),
+            ret = oneshot_accumulate(comm, kptr(comm, recvbuf, my_off),
+                                     kptr(comm, recvbuf,
+                                          oneshot_inbox_off(nranks, q)),
                                      my_bytes / elem_size, dtype, op, stream);
             if (ret != KCCL_SUCCESS) return ret;
         }
@@ -1515,10 +1579,10 @@ static kccl_result_t kccl_allreduce_twoshot(
     if (my_bytes) {
         for (int q = 0; q < nranks; q++) {
             if (q == rank) continue;
-            kccl_buffer_t lb = { .ptr   = (char*)recvbuf + my_off,
+            kccl_buffer_t lb = { .ptr   = kptr(comm, recvbuf, my_off),
                                  .size  = my_bytes, .dtype = dtype,
                                  .count = my_bytes / elem_size };
-            kccl_buffer_t rb = { .ptr   = (char*)comm->peer_bufs[q] + my_off,
+            kccl_buffer_t rb = { .ptr   = kptr(comm, comm->peer_bufs[q], my_off),
                                  .size  = my_bytes, .dtype = dtype,
                                  .count = my_bytes / elem_size };
             ret = comm->ops->put(comm->channels[q], q, &lb, &rb, my_bytes,
@@ -1549,13 +1613,18 @@ kccl_result_t kccl_allreduce(
     const int    nranks = comm->nranks;
     const size_t total  = count * kccl_dtype_size(dtype);
 
+    /* A plugin with a copy/reduce granule is handed whole granules only. */
+    if (misaligned(comm, total)) return KCCL_ERR_NOT_SUPPORTED;
+
     /* N=1: trivial copy */
     if (nranks == 1) {
-        if (sendbuf != recvbuf) memcpy(recvbuf, sendbuf, total);
+        if (sendbuf == recvbuf) return KCCL_SUCCESS;
+        if (no_host_touch(comm)) return comm->ops->mem_copy(recvbuf, sendbuf, total);
+        memcpy(recvbuf, sendbuf, total);
         return KCCL_SUCCESS;
     }
 
-    kccl_result_t dt_ret = check_host_reduce_dtype(comm, dtype);
+    kccl_result_t dt_ret = check_reduce_args(comm, dtype, op);
     if (dt_ret != KCCL_SUCCESS) return dt_ret;
 
     /* Algorithm selection:
@@ -1569,7 +1638,7 @@ kccl_result_t kccl_allreduce(
      * it is only safe now that semaphores count per source rank — before that
      * a later round's peer could satisfy an earlier round's wait and the rank
      * would reduce a buffer nobody had written. */
-    if (comm->device_type == KCCL_DEVICE_CPU &&
+    if (comm->device_type == KCCL_DEVICE_CPU && !comm->device_mem &&
         total < KCCL_RING_THRESHOLD &&
         is_power_of_two(nranks)) {
         return kccl_allreduce_rh(sendbuf, recvbuf, count, dtype, op, comm, stream);
@@ -1589,9 +1658,10 @@ kccl_result_t kccl_allreduce(
      *
      * Deliberately capped.  Every large-message size is above both caps and
      * runs the ring unchanged.  AVG is excluded because its host-side rescale
-     * would have to read device memory. */
-    if (comm->device_type == KCCL_DEVICE_GPU &&
-        op != KCCL_REDUCE_AVG && total > 0) {
+     * would have to read device memory.  If the knobs put the inboxes off the
+     * plugin's granule (align_bytes), the ring runs instead. */
+    if (comm->device_mem && op != KCCL_REDUCE_AVG && total > 0 &&
+        !misaligned(comm, oneshot_anchor(nranks))) {
         const size_t os = oneshot_max(nranks);
         const size_t ts = twoshot_max(nranks);
         if (total <= (os > ts ? os : ts) && oneshot_usable(comm)) {
@@ -1786,7 +1856,7 @@ static kccl_result_t ring_rs_range(kccl_comm_impl_t* comm,
 
     /* With posted signals, run the flat ring's piece schedule instead.  Puts
      * posted so far read `work` until the flush at cleanup. */
-    const int posted = comm->device_type != KCCL_DEVICE_GPU && comm->ext;
+    const int posted = !comm->device_mem && comm->has_posted;
     if (posted) {
         size_t pc = ring_piece_bytes() / elem_size * elem_size;
         if (pc == 0 || pc > chunk_bytes) pc = chunk_bytes;
@@ -1956,7 +2026,7 @@ static kccl_result_t ring_ag_range(kccl_comm_impl_t* comm, void* recvbuf,
         return KCCL_ERR_INVALID_ARGUMENT;
     }
 
-    const int posted = comm->device_type != KCCL_DEVICE_GPU && comm->ext;
+    const int posted = !comm->device_mem && comm->has_posted;
     for (int step = 0; step < nranks - 1; step++) {
         int sc = ((rank + 1 - step) % nranks + nranks) % nranks;
         size_t so = base + (size_t)sc * chunk_bytes;
@@ -2974,10 +3044,13 @@ kccl_result_t kccl_allreduce_hier(
     for (int l = 0; l < nlevels; l++) {
         kccl_comm_impl_t* c = C(level_comms[l]);
         if (!c) return KCCL_ERR_INVALID_ARGUMENT;
+        /* The level schedules below copy and scale on the host wherever the
+         * plugin is not the GPU one. */
+        if (no_host_touch(c)) return KCCL_ERR_NOT_SUPPORTED;
         kccl_result_t dt_ret = check_avg(c, op);
         if (dt_ret != KCCL_SUCCESS) return dt_ret;
         if (c->nranks == 1) continue;
-        dt_ret = check_host_reduce_dtype(c, dtype);
+        dt_ret = check_reduce_args(c, dtype, op);
         if (dt_ret != KCCL_SUCCESS) return dt_ret;
     }
 
@@ -3188,21 +3261,29 @@ kccl_result_t kccl_allgather(
     const size_t chunk     = count * elem_size;
     kccl_result_t ret      = KCCL_SUCCESS;
 
+    /* Every slot of recvbuf starts on a granule, or the plugin cannot take it. */
+    if (misaligned(comm, chunk)) return KCCL_ERR_NOT_SUPPORTED;
+
     /* Place our own data.  On the host, a sendbuf outside recvbuf is copied
      * after the barrier, piece by piece, so that each piece's put overlaps
      * the next copy; one inside recvbuf may be overwritten by peers once
      * the barrier is passed, so it is copied first. */
-    char* own = (char*)recvbuf + (size_t)rank * chunk;
+    char* own = kptr(comm, recvbuf, (size_t)rank * chunk);
     const char* src = sendbuf;
     const uintptr_t s0 = (uintptr_t)sendbuf, r0 = (uintptr_t)recvbuf;
-    const int outside = s0 + chunk <= r0 || s0 >= r0 + (size_t)nranks * chunk;
-    const int host_copy_own = comm->device_type != KCCL_DEVICE_GPU &&
-                              nranks > 1 && outside;
+    const int outside = (uintptr_t)kptr(comm, sendbuf, chunk) <= r0 ||
+                        s0 >= (uintptr_t)kptr(comm, recvbuf, (size_t)nranks * chunk);
+    const int host_copy_own = !comm->device_mem && nranks > 1 && outside;
     if (comm->device_type == KCCL_DEVICE_GPU && comm->ops->mem_copy)
         comm->ops->mem_copy(own, sendbuf, chunk);
     else if (comm->device_type == KCCL_DEVICE_GPU)
         memcpy(own, sendbuf, chunk);
-    else if (!host_copy_own && own != src)
+    else if (no_host_touch(comm)) {
+        if (own != src) {
+            ret = comm->ops->mem_copy(own, sendbuf, chunk);
+            if (ret != KCCL_SUCCESS) return ret;
+        }
+    } else if (!host_copy_own && own != src)
         host_copy(comm, own, sendbuf, chunk);
 
     if (nranks == 1) return KCCL_SUCCESS;
@@ -3266,14 +3347,29 @@ cleanup:
  * chunk-sized recvbuf, which cannot double as the landing area the ring needs
  * (and see the note there — it does not work for nranks > 2).
  * ───────────────────────────────────────────────────────────────────────── */
+/* Callers of the half-ring entry points turn the chunk index back into an
+ * offset with the unrounded chunk size, ceil(count / nranks) elements, so a
+ * plugin with a copy/reduce granule takes only counts whose chunks already
+ * fall on granules — the rounding in kccl_allreduce_ring_phases() is then a
+ * no-op. */
+static int ring_half_misaligned(const kccl_comm_impl_t* comm, size_t count,
+                                kccl_dtype_t dtype)
+{
+    const size_t esz   = kccl_dtype_size(dtype);
+    const size_t chunk = (count + (size_t)comm->nranks - 1) / (size_t)comm->nranks * esz;
+    return misaligned(comm, count * esz) || misaligned(comm, chunk);
+}
+
 kccl_result_t kccl_allreduce_ring_rs(
     const void* sendbuf, void* recvbuf,
     size_t count, kccl_dtype_t dtype, kccl_reduce_op_t op,
     kccl_comm_t comm_h, kccl_stream_t stream, int* my_chunk_out)
 {
     kccl_comm_impl_t* comm = C(comm_h);
+    if (comm && ring_half_misaligned(comm, count, dtype))
+        return KCCL_ERR_NOT_SUPPORTED;
     if (comm && comm->nranks > 1) {
-        kccl_result_t dt_ret = check_host_reduce_dtype(comm, dtype);
+        kccl_result_t dt_ret = check_reduce_args(comm, dtype, op);
         if (dt_ret != KCCL_SUCCESS) return dt_ret;
     }
     return kccl_allreduce_ring_phases(sendbuf, recvbuf, count, dtype, op,
@@ -3285,6 +3381,9 @@ kccl_result_t kccl_allreduce_ring_ag(
     void* recvbuf, size_t count, kccl_dtype_t dtype,
     kccl_comm_t comm_h, kccl_stream_t stream)
 {
+    kccl_comm_impl_t* comm = C(comm_h);
+    if (comm && ring_half_misaligned(comm, count, dtype))
+        return KCCL_ERR_NOT_SUPPORTED;
     /* sendbuf NULL: the AllGather half reduces nothing and reads only recvbuf.
      * KCCL_REDUCE_SUM is passed for the signature's sake and never applied. */
     return kccl_allreduce_ring_phases(NULL, recvbuf, count, dtype,
@@ -3320,15 +3419,21 @@ kccl_result_t kccl_reducescatter(
     kccl_result_t ret       = check_avg(comm, op);
     if (ret != KCCL_SUCCESS) return ret;
 
+    /* Each rank's chunk starts on a granule, or the plugin cannot take it. */
+    if (misaligned(comm, chunk)) return KCCL_ERR_NOT_SUPPORTED;
+
     if (nranks == 1) {
         if (comm->device_type == KCCL_DEVICE_GPU && comm->ops->mem_copy)
             comm->ops->mem_copy(recvbuf, sendbuf, chunk);
+        else if (no_host_touch(comm))
+            return recvbuf == sendbuf ? KCCL_SUCCESS
+                                      : comm->ops->mem_copy(recvbuf, sendbuf, chunk);
         else
             memcpy(recvbuf, sendbuf, chunk);
         return KCCL_SUCCESS;
     }
 
-    ret = check_host_reduce_dtype(comm, dtype);
+    ret = check_reduce_args(comm, dtype, op);
     if (ret != KCCL_SUCCESS) return ret;
 
     const int send_to   = (rank + 1) % nranks;
@@ -3359,10 +3464,11 @@ kccl_result_t kccl_reducescatter(
         }
     }
     const uintptr_t rb0 = (uintptr_t)recvbuf, ob0 = (uintptr_t)comm->own_buf;
-    if (comm->device_type == KCCL_DEVICE_GPU &&
-        rb0 < ob0 + comm->own_buf_size && ob0 < rb0 + chunk) {
-        fprintf(stderr, "[KCCL] reducescatter: on GPU, recvbuf must not overlap the "
-                        "registered receive buffer\n");
+    if (comm->device_mem &&
+        rb0 < (uintptr_t)kptr(comm, comm->own_buf, align_up(comm, comm->own_buf_size)) &&
+        ob0 < (uintptr_t)kptr(comm, recvbuf, chunk)) {
+        fprintf(stderr, "[KCCL] reducescatter: in device memory, recvbuf must not "
+                        "overlap the registered receive buffer\n");
         return KCCL_ERR_NOT_SUPPORTED;
     }
     int have = -1;
@@ -3373,9 +3479,10 @@ kccl_result_t kccl_reducescatter(
     if (have < 0) have = send_to;
     ret = kccl_barrier(comm_h, stream);
     if (ret != KCCL_SUCCESS) return ret;
-    kccl_buffer_t lb = { .ptr=(char*)comm->own_buf + (size_t)have * chunk,
+    kccl_buffer_t lb = { .ptr=kptr(comm, comm->own_buf, (size_t)have * chunk),
                          .size=chunk, .dtype=dtype, .count=count };
-    kccl_buffer_t rb = { .ptr=(char*)comm->peer_bufs[send_to] + (size_t)send_to * chunk,
+    kccl_buffer_t rb = { .ptr=kptr(comm, comm->peer_bufs[send_to],
+                                   (size_t)send_to * chunk),
                          .size=chunk, .dtype=dtype, .count=count };
     ret = comm->ops->put(comm->channels[send_to], send_to, &lb, &rb, chunk, stream);
     if (ret != KCCL_SUCCESS) return ret;
@@ -3389,9 +3496,10 @@ kccl_result_t kccl_reducescatter(
                           comm->semaphores[rank],
                           comm->recv_counters[recv_from], KCCL_WAIT_TIMEOUT_US, stream);
     if (ret != KCCL_SUCCESS) return ret;
-    const void* mine = (char*)comm->own_buf + (size_t)rank * chunk;
+    const void* mine = kptr(comm, comm->own_buf, (size_t)rank * chunk);
     if (recvbuf != mine) {
-        if (comm->device_type == KCCL_DEVICE_GPU && comm->ops->mem_copy)
+        if ((comm->device_type == KCCL_DEVICE_GPU && comm->ops->mem_copy) ||
+            no_host_touch(comm))
             return comm->ops->mem_copy(recvbuf, mine, chunk);
         memmove(recvbuf, mine, chunk);
     }
@@ -3416,6 +3524,7 @@ kccl_result_t kccl_broadcast(
 
     if (nranks == 1 || sz == 0) return KCCL_SUCCESS;
     if (root < 0 || root >= nranks) return KCCL_ERR_INVALID_ARGUMENT;
+    if (misaligned(comm, sz)) return KCCL_ERR_NOT_SUPPORTED;
 
     /* Entry barrier: root's PUT lands in a peer's receive buffer, so it must
      * not start until every rank has finished preparing that buffer and has
@@ -3458,7 +3567,8 @@ kccl_result_t kccl_broadcast(
                               comm->recv_counters[root], KCCL_WAIT_TIMEOUT_US, stream);
         if (ret != KCCL_SUCCESS) return ret;
         if (comm->own_buf && buf != comm->own_buf) {
-            if (comm->device_type == KCCL_DEVICE_GPU && comm->ops->mem_copy)
+            if ((comm->device_type == KCCL_DEVICE_GPU && comm->ops->mem_copy) ||
+                no_host_touch(comm))
                 ret = comm->ops->mem_copy(buf, comm->own_buf, sz);
             else
                 memcpy(buf, comm->own_buf, sz);
@@ -3482,12 +3592,15 @@ kccl_result_t kccl_reduce(
     kccl_result_t ret   = check_avg(comm, op);
     if (ret != KCCL_SUCCESS) return ret;
 
+    /* Root stages and accumulates on the host (host_copy, host_reduce). */
+    if (no_host_touch(comm)) return KCCL_ERR_NOT_SUPPORTED;
+
     if (nranks == 1) {
         if (sendbuf != recvbuf) memcpy(recvbuf, sendbuf, sz);
         return KCCL_SUCCESS;
     }
 
-    ret = check_host_reduce_dtype(comm, dtype);
+    ret = check_reduce_args(comm, dtype, op);
     if (ret != KCCL_SUCCESS) return ret;
 
     if (rank == root) {
@@ -3571,7 +3684,8 @@ static size_t alltoall_pairwise_min(void)
 static kccl_result_t own_copy(kccl_comm_impl_t* comm, void* dst, const void* src,
                               size_t bytes)
 {
-    if (comm->device_type == KCCL_DEVICE_GPU && comm->ops->mem_copy)
+    if ((comm->device_type == KCCL_DEVICE_GPU && comm->ops->mem_copy) ||
+        no_host_touch(comm))
         return comm->ops->mem_copy(dst, src, bytes);
     memmove(dst, src, bytes);
     return KCCL_SUCCESS;
@@ -3592,13 +3706,14 @@ kccl_result_t kccl_alltoall(
     if (esize == 0 || count > SIZE_MAX / esize / (size_t)nranks)
         return KCCL_ERR_INVALID_ARGUMENT;
     const size_t chunk = count * esize;
+    if (misaligned(comm, chunk)) return KCCL_ERR_NOT_SUPPORTED;
 
-    char*       own_dst = (char*)recvbuf + (size_t)rank * chunk;
-    const char* own_src = (const char*)sendbuf + (size_t)rank * chunk;
+    char*       own_dst = (char*)kptr(comm, recvbuf, (size_t)rank * chunk);
+    const char* own_src = (const char*)kptr(comm, sendbuf, (size_t)rank * chunk);
     if (nranks == 1) return own_copy(comm, own_dst, own_src, chunk);
     /* Moving peers' blocks out of the window is host-side only. */
     char* const win = comm->own_buf;
-    if (comm->device_type == KCCL_DEVICE_GPU && win && (char*)recvbuf != win)
+    if (comm->device_mem && win && (char*)recvbuf != win)
         return KCCL_ERR_NOT_SUPPORTED;
 
     /* Ranks that know every window size reject together, before any peer
@@ -3626,16 +3741,16 @@ kccl_result_t kccl_alltoall(
      * flight, then flush.  Without posted signals, signal() may wait for
      * the puts before the copy starts.  Pairwise steps keep a port from
      * receiving from several senders at once. */
-    const int    posted = comm->device_type != KCCL_DEVICE_GPU && comm->ext;
+    const int    posted = !comm->device_mem && comm->has_posted;
     const size_t pw_min = alltoall_pairwise_min();
     const int pairwise  = posted && nranks > 2 && pw_min > 0 && chunk >= pw_min;
     int issued = 0, waited = 0;
     for (int step = 1; step < nranks; step++) {
         int peer = (rank + step) % nranks;
         /* PUT sendbuf[peer] → peer.recvbuf[rank] */
-        kccl_buffer_t lb = { .ptr=(char*)sendbuf + (size_t)peer * chunk,
+        kccl_buffer_t lb = { .ptr=kptr(comm, sendbuf, (size_t)peer * chunk),
                              .size=chunk, .dtype=dtype, .count=count };
-        kccl_buffer_t rb = { .ptr=(char*)comm->peer_bufs[peer] + (size_t)rank * chunk,
+        kccl_buffer_t rb = { .ptr=kptr(comm, comm->peer_bufs[peer], (size_t)rank * chunk),
                              .size=chunk, .dtype=dtype, .count=count };
         issued = step;
         ret = comm->ops->put(comm->channels[peer], peer, &lb, &rb, chunk, stream);

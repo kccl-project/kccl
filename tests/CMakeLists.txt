@@ -112,6 +112,30 @@ add_test(NAME test_reducescatter_nranks COMMAND test_reducescatter_nranks)
 set_tests_properties(test_reducescatter_nranks PROPERTIES TIMEOUT 120)
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Test: kccl_plugin_ext_t v2 on a test-only interleaved plugin.  Variants: _ring
+# (ring only), _twoshot (two-shot up to 1 MiB), _odd_anchor (inboxes off the
+# granule).  Both knobs are always set so the environment cannot change a run.
+# ─────────────────────────────────────────────────────────────────────────────
+add_library(kccl_plugin_ilvtest SHARED kccl_plugin_ilvtest.c)
+target_link_libraries(kccl_plugin_ilvtest PRIVATE kccl Threads::Threads)
+target_include_directories(kccl_plugin_ilvtest PRIVATE ${CMAKE_SOURCE_DIR}/include)
+add_executable(test_device_layout test_device_layout.c)
+target_link_libraries(test_device_layout PRIVATE kccl kccl_plugin_ilvtest Threads::Threads)
+target_include_directories(test_device_layout PRIVATE ${CMAKE_SOURCE_DIR}/include)
+foreach(_v "default;;" "ring;0;0" "twoshot;0;1048576" "odd_anchor;1000;0")
+    list(GET _v 0 _name)
+    list(GET _v 1 _os)
+    list(GET _v 2 _ts)
+    set(_test test_device_layout)
+    if(NOT _name STREQUAL "default")
+        set(_test test_device_layout_${_name})
+    endif()
+    add_test(NAME ${_test} COMMAND test_device_layout)
+    set_tests_properties(${_test} PROPERTIES TIMEOUT 300
+                         ENVIRONMENT "KCCL_ONESHOT_MAX=${_os};KCCL_TWOSHOT_MAX=${_ts}")
+endforeach()
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Test: kccl_mem_* API (CPU)
 # ─────────────────────────────────────────────────────────────────────────────
 add_executable(test_mem_api test_mem_api.c)
