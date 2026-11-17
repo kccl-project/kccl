@@ -112,6 +112,58 @@ add_test(NAME test_reducescatter_nranks COMMAND test_reducescatter_nranks)
 set_tests_properties(test_reducescatter_nranks PROPERTIES TIMEOUT 120)
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Test: kccl_plugin_ext_t v2 on a test-only interleaved plugin.  Variants: _ring
+# (ring only), _twoshot (two-shot up to 1 MiB), _odd_anchor (inboxes off the
+# granule).  Both knobs are always set so the environment cannot change a run.
+# ─────────────────────────────────────────────────────────────────────────────
+add_library(kccl_plugin_ilvtest SHARED kccl_plugin_ilvtest.c)
+target_link_libraries(kccl_plugin_ilvtest PRIVATE kccl Threads::Threads)
+target_include_directories(kccl_plugin_ilvtest PRIVATE ${CMAKE_SOURCE_DIR}/include)
+add_executable(test_device_layout test_device_layout.c)
+target_link_libraries(test_device_layout PRIVATE kccl kccl_plugin_ilvtest Threads::Threads)
+target_include_directories(test_device_layout PRIVATE ${CMAKE_SOURCE_DIR}/include)
+foreach(_v "default;;" "ring;0;0" "twoshot;0;1048576" "odd_anchor;1000;0")
+    list(GET _v 0 _name)
+    list(GET _v 1 _os)
+    list(GET _v 2 _ts)
+    set(_test test_device_layout)
+    if(NOT _name STREQUAL "default")
+        set(_test test_device_layout_${_name})
+    endif()
+    add_test(NAME ${_test} COMMAND test_device_layout)
+    set_tests_properties(${_test} PROPERTIES TIMEOUT 300
+                         ENVIRONMENT "KCCL_ONESHOT_MAX=${_os};KCCL_TWOSHOT_MAX=${_ts}")
+endforeach()
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Test: the LPU plugin on HART host-mock.  Default: device contract (fp16/bf16
+# SUM/PROD); _staged: host reduce, also fp32/int32/MAX/MIN; _ring: ring only.
+# _staged and _ring shrink staging so copies split; every knob is set.
+# ─────────────────────────────────────────────────────────────────────────────
+if(TARGET kccl_plugin_lpu)
+    add_executable(test_lpu_plugin test_lpu_plugin.c)
+    target_link_libraries(test_lpu_plugin PRIVATE kccl kccl_plugin_lpu Threads::Threads)
+    target_include_directories(test_lpu_plugin PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    if("host" IN_LIST hart_BACKENDS)
+        set(_lpu_env "HA_BACKEND=host;HA_MOCK_DEVICE_COUNT=4;KCCL_LPU_P2P=;KCCL_LPU_MAX_ROWS=;KCCL_LPU_KERNEL_DIR=")
+        add_test(NAME test_lpu_plugin
+                 COMMAND test_lpu_plugin --reduce=host --contract=1 --min-devices=4)
+        add_test(NAME test_lpu_plugin_staged
+                 COMMAND test_lpu_plugin --reduce=staged --contract=0 --min-devices=4)
+        add_test(NAME test_lpu_plugin_ring
+                 COMMAND test_lpu_plugin --reduce=host --contract=1 --min-devices=4)
+        set_tests_properties(test_lpu_plugin test_lpu_plugin_staged test_lpu_plugin_ring
+                             PROPERTIES TIMEOUT 600 LABELS "lpu")
+        set_tests_properties(test_lpu_plugin PROPERTIES ENVIRONMENT
+            "${_lpu_env};KCCL_LPU_REDUCE=;KCCL_LPU_STAGE_BYTES=;KCCL_ONESHOT_MAX=;KCCL_TWOSHOT_MAX=")
+        set_tests_properties(test_lpu_plugin_staged PROPERTIES ENVIRONMENT
+            "${_lpu_env};KCCL_LPU_REDUCE=staged;KCCL_LPU_STAGE_BYTES=65536;KCCL_ONESHOT_MAX=;KCCL_TWOSHOT_MAX=")
+        set_tests_properties(test_lpu_plugin_ring PROPERTIES ENVIRONMENT
+            "${_lpu_env};KCCL_LPU_REDUCE=;KCCL_LPU_STAGE_BYTES=131072;KCCL_ONESHOT_MAX=0;KCCL_TWOSHOT_MAX=0")
+    endif()
+endif()
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Test: kccl_mem_* API (CPU)
 # ─────────────────────────────────────────────────────────────────────────────
 add_executable(test_mem_api test_mem_api.c)

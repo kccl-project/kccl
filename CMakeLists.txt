@@ -279,6 +279,86 @@ if(KCCL_BUILD_DPU_PLUGIN)
 endif()
 
 # ─────────────────────────────────────────────────────────────────────────────
+# HyperAccel LPU plugin (libkccl_plugin_lpu), built on HART:
+#   -DKCCL_BUILD_LPU_PLUGIN=ON -DHART_PACKAGE_DIR=<prefix with cmake/hartConfig.cmake>
+# KCCL_LPU_LEGATO_BIN_DIR: reduce kernels to embed.  See src/plugins/lpu/README.md.
+# ─────────────────────────────────────────────────────────────────────────────
+option(KCCL_BUILD_LPU_PLUGIN "Build the HyperAccel LPU plugin (requires HART)" OFF)
+
+if(KCCL_BUILD_LPU_PLUGIN)
+    set(HART_PACKAGE_DIR "" CACHE PATH "HART package prefix (holds cmake/hartConfig.cmake)")
+    set(KCCL_LPU_LEGATO_BIN_DIR "" CACHE PATH "Directory of the recvReduceCopy*.bin kernels to embed")
+    set(KCCL_LPU_KERNEL_CHIP "BerthaCloudEVT0" CACHE STRING
+        "HaDeviceVersion the embedded kernels were built for")
+    if(NOT HART_PACKAGE_DIR)
+        message(FATAL_ERROR "[KCCL] KCCL_BUILD_LPU_PLUGIN=ON needs -DHART_PACKAGE_DIR=<HART prefix>")
+    endif()
+    # find_package() reuses a cached hart_DIR before it looks at PATHS, so a
+    # changed HART_PACKAGE_DIR must drop it.
+    if(NOT "${HART_PACKAGE_DIR}" STREQUAL "${_KCCL_HART_PACKAGE_DIR_USED}")
+        unset(hart_DIR CACHE)
+    endif()
+    # No version pin: the package's version does not follow the SDK release.
+    find_package(hart CONFIG REQUIRED PATHS "${HART_PACKAGE_DIR}/cmake" NO_DEFAULT_PATH)
+    set(_KCCL_HART_PACKAGE_DIR_USED "${HART_PACKAGE_DIR}" CACHE INTERNAL "")
+
+    add_library(kccl_plugin_lpu SHARED
+        src/plugins/lpu/kccl_plugin_lpu.cpp
+        src/plugins/lpu/lpu_hal.cpp
+    )
+    target_include_directories(kccl_plugin_lpu PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    target_include_directories(kccl_plugin_lpu PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/src/plugins/lpu>)
+    # kccl: the plugin asks the framework for ranks, devices and the bootstrap.
+    target_link_libraries(kccl_plugin_lpu PRIVATE kccl hart::ha_hart Threads::Threads)
+
+    # The backend when HA_BACKEND is unset, where the prefix settles it: a
+    # host-mock build, or a prefix with one backend.  A prefix serving several
+    # (HART_BUILD_BACKEND=all) runs a default the package does not publish,
+    # so the plugin then asks for HA_BACKEND instead of guessing.
+    list(LENGTH hart_BACKENDS _lpu_nbackends)
+    if(hart_HOST_MOCK)
+        set(_lpu_backend host)
+    elseif(_lpu_nbackends EQUAL 1)
+        set(_lpu_backend ${hart_BACKENDS})
+    else()
+        set(_lpu_backend "")
+    endif()
+    target_compile_definitions(kccl_plugin_lpu PRIVATE
+        KCCL_LPU_DEFAULT_BACKEND="${_lpu_backend}")
+
+    if(KCCL_LPU_LEGATO_BIN_DIR)
+        set(_lpu_kernels "")
+        foreach(_k recvReduceCopy recvReduceCopyBf16 recvReduceCopyProd recvReduceCopyProdBf16)
+            if(NOT EXISTS "${KCCL_LPU_LEGATO_BIN_DIR}/${_k}.bin")
+                message(FATAL_ERROR "[KCCL] ${KCCL_LPU_LEGATO_BIN_DIR}/${_k}.bin not found")
+            endif()
+            list(APPEND _lpu_kernels "${_k}=${KCCL_LPU_LEGATO_BIN_DIR}/${_k}.bin")
+        endforeach()
+        hart_add_kernel_library(kccl_plugin_lpu SYMBOL kKcclLpuKernels
+            SET CHIP ${KCCL_LPU_KERNEL_CHIP} KERNELS ${_lpu_kernels})
+        target_compile_definitions(kccl_plugin_lpu PRIVATE KCCL_LPU_HAVE_KERNELS)
+    endif()
+
+    set_target_properties(kccl_plugin_lpu PROPERTIES
+        OUTPUT_NAME   kccl_plugin_lpu
+        PREFIX        "lib"
+        INSTALL_RPATH "${CMAKE_INSTALL_PREFIX}/lib/kccl;${hart_PREFIX_DIR}"
+    )
+    install(TARGETS kccl_plugin_lpu
+        LIBRARY DESTINATION lib/kccl
+    )
+    install(FILES src/plugins/lpu/kccl_plugin_lpu_ext.h
+        DESTINATION include/kccl
+    )
+    if(NOT _lpu_backend)
+        set(_lpu_backend "none; set HA_BACKEND at run time")
+    endif()
+    message(STATUS "[KCCL] LPU plugin: HART ${hart_PREFIX_DIR} (backends: ${hart_BACKENDS}, "
+                   "default: ${_lpu_backend}), kernels: ${KCCL_LPU_LEGATO_BIN_DIR}")
+endif()
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Tests
 # ─────────────────────────────────────────────────────────────────────────────
 if(KCCL_BUILD_TESTS)
@@ -324,6 +404,7 @@ message(STATUS "║  GPU plugin  : ${KCCL_BUILD_GPU_PLUGIN}")
 message(STATUS "║  GPU IB xport: ${KCCL_BUILD_GPU_IB_PLUGIN}")
 message(STATUS "║  NPU plugin  : ${KCCL_BUILD_NPU_PLUGIN}")
 message(STATUS "║  DPU plugin  : ${KCCL_BUILD_DPU_PLUGIN}")
+message(STATUS "║  LPU plugin  : ${KCCL_BUILD_LPU_PLUGIN}")
 message(STATUS "║  CUDA found  : ${CUDAToolkit_FOUND}")
 message(STATUS "║  MPI         : ${MPI_FOUND}")
 message(STATUS "║  Tests       : ${KCCL_BUILD_TESTS}")

@@ -198,18 +198,86 @@ kccl_result_t kccl_plugin_unload(kccl_plugin_ops_t* ops) {
  * Communicator management
  * ========================================================================= */
 
-/* Extensions of the plugin whose library holds `ops`, or NULL.  Looked up
- * there by symbol, so a plugin built without them is never misread. */
-static const kccl_plugin_ext_t* plugin_ext(const kccl_plugin_ops_t* ops) {
-    Dl_info info;
-    if (!dladdr(ops, &info) || !info.dli_fname) return NULL;
+/* Extensions exported by the shared object that holds `addr`, or NULL.
+ * dlsym() also searches the object's dependencies (for an executable, every
+ * global object), so check that the symbol is the object's own, or a binary
+ * linking several plugins could get another plugin's extensions. */
+static const kccl_plugin_ext_t* ext_of_object(const void* addr) {
+    Dl_info info, sym;
+    if (!addr || !dladdr(addr, &info) || !info.dli_fname || !info.dli_fname[0])
+        return NULL;
     void* h = dlopen(info.dli_fname, RTLD_LAZY | RTLD_NOLOAD);
     if (!h) return NULL;
-    kccl_plugin_ext_fn fn = (kccl_plugin_ext_fn)dlsym(h, KCCL_PLUGIN_EXT_SYMBOL);
-    const kccl_plugin_ext_t* ext = fn ? fn() : NULL;
+    void* fn = dlsym(h, KCCL_PLUGIN_EXT_SYMBOL);
+    const kccl_plugin_ext_t* ext = NULL;
+    if (fn && dladdr(fn, &sym) && sym.dli_fbase == info.dli_fbase)
+        ext = ((kccl_plugin_ext_fn)fn)();
     dlclose(h);
-    if (ext && (ext->size < sizeof(*ext) || !ext->signal_post || !ext->flush)) ext = NULL;
     return ext;
+}
+
+/* Extensions of the plugin whose library holds `ops`, or NULL, found by
+ * symbol so a plugin built without them is never misread.  Pass the plugin's
+ * own table: a copy in another object gets no extensions, and a device-memory
+ * plugin then fails kccl_comm_create instead of running on the host model. */
+static const kccl_plugin_ext_t* plugin_ext(const kccl_plugin_ops_t* ops) {
+    const kccl_plugin_ext_t* ext = ext_of_object(ops);
+    /* A struct must at least hold the v1 fields; later ones are read only
+     * where `size` covers them. */
+    if (ext && !KCCL_PLUGIN_EXT_HAS(ext, flush)) ext = NULL;
+    return ext;
+}
+
+/* Resolve the communicator's view of `ext` (kccl_comm_internal.h).  Fails
+ * only for a plugin that declares something the framework cannot honour. */
+static kccl_result_t comm_apply_ext(kccl_comm_impl_t* comm) {
+    const kccl_plugin_ext_t* ext = comm->ext;
+
+    comm->device_mem = comm->device_type == KCCL_DEVICE_GPU;
+    comm->align      = 1;
+    if (!ext) return KCCL_SUCCESS;
+
+    /* Posted signals need both halves; a plugin with only one never gets
+     * the posted schedule. */
+    comm->has_posted = ext->signal_post && ext->flush;
+
+    const uint64_t caps  = KCCL_PLUGIN_EXT_HAS(ext, caps) ? ext->caps : 0;
+    const size_t   align = KCCL_PLUGIN_EXT_HAS(ext, align_bytes) ? ext->align_bytes : 0;
+    void* (*ptr_add)(kccl_comm_t, void*, size_t) =
+        KCCL_PLUGIN_EXT_HAS(ext, ptr_add) ? ext->ptr_add : NULL;
+
+    if (KCCL_PLUGIN_EXT_HAS(ext, reduce_supported))
+        comm->reduce_supported = ext->reduce_supported;
+
+    const char* name = comm->ops->name ? comm->ops->name : "?";
+    if (caps & KCCL_PLUGIN_CAP_DEVICE_MEM) {
+        /* The framework's only way to copy device memory locally. */
+        if (!comm->ops->mem_copy) {
+            fprintf(stderr, "[KCCL] plugin %s declares KCCL_PLUGIN_CAP_DEVICE_MEM "
+                            "without mem_copy\n", name);
+            return KCCL_ERR_INVALID_ARGUMENT;
+        }
+        comm->device_mem = 1;
+    }
+
+    /* A layout is only meaningful for memory the framework does not touch
+     * itself: the host paths do their own pointer arithmetic, and so do the
+     * GPU-only paths (hierarchy, kccl_reduce) that a GPU-type plugin keeps. */
+    if ((align > 1 || ptr_add) &&
+        (!(caps & KCCL_PLUGIN_CAP_DEVICE_MEM) || comm->device_type == KCCL_DEVICE_GPU)) {
+        fprintf(stderr, "[KCCL] plugin %s declares a buffer layout; that needs "
+                        "KCCL_PLUGIN_CAP_DEVICE_MEM and a device type other than "
+                        "GPU\n", name);
+        return KCCL_ERR_INVALID_ARGUMENT;
+    }
+    if (align > 1 && align % 8 != 0) {
+        fprintf(stderr, "[KCCL] plugin %s: align_bytes %zu is not a multiple of 8\n",
+                name, align);
+        return KCCL_ERR_INVALID_ARGUMENT;
+    }
+    if (align > 1) comm->align = align;
+    comm->ptr_add = ptr_add;
+    return KCCL_SUCCESS;
 }
 
 kccl_result_t kccl_comm_create(
@@ -234,6 +302,9 @@ kccl_result_t kccl_comm_create(
     comm->ext          = plugin_ext(ops);
     comm->cfg          = cfg ? *cfg : g_kccl.default_cfg;
 
+    kccl_result_t r = comm_apply_ext(comm);
+    if (r != KCCL_SUCCESS) { free(comm); return r; }
+
     /* One WAIT counter per source rank — see kccl_comm_internal.h. */
     comm->recv_counters = calloc((size_t)nranks, sizeof(uint64_t));
     if (!comm->recv_counters) { free(comm); return KCCL_ERR_OUT_OF_MEMORY; }
@@ -241,14 +312,15 @@ kccl_result_t kccl_comm_create(
     pthread_mutex_init(&comm->lock, NULL);
     pthread_mutex_init(&comm->host_pool_lock, NULL);
 
-    kccl_result_t r = ops->init(&comm->cfg);
+    r = ops->init(&comm->cfg);
     if (r != KCCL_SUCCESS) { free(comm); return r; }
 
-    /* Scratch memory — device memory for GPU, pinned host memory for CPU/others */
+    /* Scratch memory — device memory for GPU and other device-memory
+     * plugins (KCCL_PLUGIN_CAP_DEVICE_MEM), pinned host memory otherwise */
     comm->scratch_size = comm->cfg.max_buffer_size > 0
                        ? comm->cfg.max_buffer_size : 256 * 1024 * 1024;
 
-    kccl_mem_flags_t scratch_flags = (ops->device_type == KCCL_DEVICE_GPU)
+    kccl_mem_flags_t scratch_flags = comm->device_mem
         ? KCCL_MEM_DEVICE
         : (KCCL_MEM_HOST | KCCL_MEM_PEER_READABLE | KCCL_MEM_PEER_WRITABLE);
     r = ops->mem_alloc(&comm->scratch_mem, comm->scratch_size, scratch_flags);
