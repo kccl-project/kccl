@@ -19,34 +19,30 @@ KCCL core ── kccl_plugin_ops_t / kccl_plugin_ext_t ── kccl_plugin_lpu.cp
 | `kccl_plugin_lpu_ext.h` | Application API (installed) |
 
 This is a prototype of the design in which the plugin sits on HART next to
-LCCL, rather than handing whole collectives to LCCL. Scope: one process, one
-thread per rank, any number of ranks per LPU.
+LCCL, rather than handing whole collectives to LCCL. Scope: LPU hardware
+only, one process, one thread per rank, any number of ranks per LPU.
 
 ## Build
 
-The plugin needs a built HART CMake package — the directory that holds
-`cmake/hartConfig.cmake`, e.g. `runtime/hart` of an SDK checkout after
-`uv sync --package hart`. Build HART elsewhere; never run CMake inside the SDK
-tree for KCCL.
+The plugin needs HART's CMake package with the hw backend: the directory of
+the installed `hart` Python package, which holds `cmake/hartConfig.cmake`.
 
 ```sh
-cmake -S . -B build -DKCCL_BUILD_LPU_PLUGIN=ON \
-  -DHART_PACKAGE_DIR=<sdk>/runtime/hart \
-  -DKCCL_LPU_LEGATO_BIN_DIR=<sdk>/communication/tests/cpp/test_data/legato
+HART_DIR=$(python3 -c "import importlib.util, pathlib; \
+print(pathlib.Path(importlib.util.find_spec('hart').origin).parent)")
+cmake -S . -B build -DKCCL_BUILD_LPU_PLUGIN=ON -DHART_PACKAGE_DIR=$HART_DIR \
+  -DKCCL_LPU_LEGATO_BIN_DIR=<directory of the reduce kernels>
 cmake --build build -j
 ```
 
 | CMake variable | Meaning | Default |
 |----------------|---------|---------|
 | `KCCL_BUILD_LPU_PLUGIN` | Build the plugin | `OFF` |
-| `HART_PACKAGE_DIR` | HART prefix (required with the plugin) | none |
+| `HART_PACKAGE_DIR` | HART package directory, with the hw backend (required with the plugin) | none |
 | `KCCL_LPU_LEGATO_BIN_DIR` | Directory of `recvReduceCopy{,Bf16,Prod,ProdBf16}.bin`, embedded with `hart_add_kernel_library` | empty: no embedded kernels |
 | `KCCL_LPU_KERNEL_CHIP` | `HaDeviceVersion` the embedded kernels were built for | `BerthaCloudEVT0` |
 
-A HART prefix built with `HART_BUILD_BACKEND=host` links the host-mock
-runtime and can only run on host-mock. For hardware or FSim, point
-`HART_PACKAGE_DIR` at a prefix built for `hw`, `sim` or `all`; `HA_BACKEND`
-then picks the backend at run time.
+If the HART package has backends besides hw, set `HA_BACKEND=hw` at run time.
 
 ## Quick start
 
@@ -101,10 +97,8 @@ kccl_lpu_memcpy_d2h(host, recvbuf, 0, bytes);
 
 | Mode (`KCCL_LPU_REDUCE`) | How | dtype × op |
 |--------------------------|-----|------------|
-| `auto` (default) | `kernel` on hw and sim; `host` on host-mock, limited to what the kernels take | fp16/bf16 × SUM, PROD |
-| `kernel` | Legato `recvReduceCopy*` kernels, at most 1024 rows per launch | fp16/bf16 × SUM, PROD |
-| `host` | Host-mock only: combines the channel images in place | every dtype × SUM, PROD, MAX, MIN |
-| `staged` | Any backend: both operands to the host, combine, result back | every dtype × SUM, PROD, MAX, MIN |
+| `kernel` (default) | Legato `recvReduceCopy*` kernels on the LPU, at most 1024 rows per launch | fp16/bf16 × SUM, PROD |
+| `staged` | Both operands to the host, combined there, the result back | every dtype × SUM, PROD, MAX, MIN |
 
 In `kernel` mode the plugin decides at `kccl_comm_create`, per LPU, whether
 the kernels can run there: the embedded set must be for the LPU's chip
@@ -113,8 +107,8 @@ the kernels can run there: the embedded set must be for the LPU's chip
 (`HA_TOOLCHAIN=1`). If not, it says why and every reducing collective returns
 `KCCL_ERR_NOT_SUPPORTED` on every rank before any data moves.
 
-On FSim (EVT0) the kernels round each fp16/bf16 addition to nearest even, as
-the `host` and `staged` modes do.
+The kernels round each fp16/bf16 addition to nearest even, as the `staged`
+mode does.
 
 AVG is refused by the core (its final scaling would read device memory), as
 are `kccl_reduce` and the hierarchical AllReduce. One-shot AllReduce on such a
@@ -122,42 +116,43 @@ communicator adds the operands in rank order on every rank, so all ranks get
 the same bits.
 
 Copies between buffers on one LPU are a single `HaMemCpyNd`. Copies between
-LPUs go through host memory (`KCCL_LPU_P2P=relay`): HART refuses them on
-host-mock and sim, and on hardware its synchronous form is the same relay.
-`KCCL_LPU_P2P=direct` (hw only) hands them to HART instead.
+LPUs go through host memory in pieces of `KCCL_LPU_STAGE_BYTES`
+(`KCCL_LPU_P2P=relay`), as HART's own synchronous cross-device copy does.
+`KCCL_LPU_P2P=direct` hands them to HART instead.
 
 ## Environment
 
 | Variable | Meaning | Default |
 |----------|---------|---------|
-| `HA_BACKEND` | HART backend: `host` (host-mock), `sim`, `hw` | the prefix's backend if it has one; required with a prefix serving several (`HART_BUILD_BACKEND=all`) |
-| `HA_MOCK_DEVICE_COUNT` | Host-mock LPUs (1-8) | HART's default |
-| `HA_MOCK_MAX_CHANNEL_DRAM_SIZE` | Host-mock bytes per DRAM channel (×8 per LPU) | 64 MiB |
+| `HA_BACKEND` | HART backend; the plugin runs only with `hw` | unset: needed only when the HART package has backends besides hw |
 | `HA_TOOLCHAIN` | HART launch-argument toolchain; `1` = Legato (needed on debug HART builds) | Legato on release builds |
-| `KCCL_LPU_REDUCE` | `auto`, `kernel`, `host`, `staged` (table above) | `auto` |
+| `KCCL_LPU_REDUCE` | `kernel` or `staged` (table above) | `kernel` |
 | `KCCL_LPU_P2P` | `relay` or `direct` | `relay` |
 | `KCCL_LPU_MAX_ROWS` | Rows per kernel launch, 1-1024 | 1024 |
 | `KCCL_LPU_KERNEL_DIR` | Load `<name>.bin` from this directory instead of the embedded kernels | unset |
 | `KCCL_LPU_STAGE_BYTES` | Host staging per piece of a relayed copy or staged reduce, a multiple of 512 | 4 MiB |
 
-The plugin prints one line at the first `kccl_comm_create` with the backend,
-the reduce mode, the kernels and the DRAM geometry. A combination that cannot
-work (for example `KCCL_LPU_REDUCE=kernel` on host-mock, where a launch fails
-and leaves the thread's stream failed) makes `kccl_comm_create` fail.
+The plugin prints one line at the first `kccl_comm_create` with the reduce
+mode, the kernels and the DRAM geometry. A setting it cannot use (an unknown
+value, or `HA_BACKEND` other than `hw`) makes `kccl_comm_create` fail.
 
 ## Tests
 
-`tests/test_lpu_plugin.c` runs every collective on host-mock with one LPU per
-rank (relayed copies) and with all ranks on one LPU (same-device copies), in
-three ctest variants: the device contract, `KCCL_LPU_REDUCE=staged` with a
-64 KiB stage, and the ring only with a 128 KiB stage (so relays go in many
-pieces). The command line tells each run what the plugin must report, and
-every knob is set in each variant. They are registered when the HART prefix
-ships the host backend:
+`tests/test_lpu_plugin.c` runs every collective with one LPU per rank (copies
+relayed between LPUs) and with all ranks on one LPU (same-device copies). It
+needs LPUs, so ctest does not run it. On a host with 4 LPUs, run it in three
+configurations; each command line tells the test what the plugin must report:
 
 ```sh
-ctest --test-dir build -L lpu --output-on-failure
+build/tests/test_lpu_plugin --reduce=kernel --contract=1 --min-devices=4
+KCCL_ONESHOT_MAX=0 KCCL_TWOSHOT_MAX=0 KCCL_LPU_STAGE_BYTES=131072 \
+  build/tests/test_lpu_plugin --reduce=kernel --contract=1 --min-devices=4
+KCCL_LPU_REDUCE=staged KCCL_LPU_STAGE_BYTES=65536 \
+  build/tests/test_lpu_plugin --reduce=staged --contract=0 --min-devices=4
 ```
+
+The second forces AllReduce onto the ring and the third reduces on the host;
+both shrink the staging, so copies between LPUs go in many pieces.
 
 `tests/test_device_layout.c` checks the core's device-memory path without HART,
 on a test-only plugin that models the interleaved layout.
@@ -165,13 +160,12 @@ on a test-only plugin that models the interleaved layout.
 ## Limits and open points
 
 - One process. HART has no IPC, so ranks in other processes would need a
-  staging transport (the design's M5).
+  staging transport.
 - Every primitive is synchronous; streams passed to collectives are ignored
   and `kccl_stream_adopt` is not supported.
-- Verified on host-mock, on FSim (EVT0, kernel reduce, 2 ranks on one device)
-  and on 4 LPUs (EVT0, one LPU per rank and all ranks on one LPU). Not yet
-  measured: the cost of relayed copies. `KCCL_LPU_P2P=direct` has not run on
-  hardware.
+- Verified on 4 LPUs (EVT0) in the three test configurations above. Not yet
+  measured: the cost of relayed copies. `KCCL_LPU_P2P=direct` has not been
+  run.
 - Several ranks may share an LPU; launches on one LPU are serialized.
 - The embedded kernels are built for one chip (`KCCL_LPU_KERNEL_CHIP`); on
   another, a launch fails with `HaKernelNoBinaryForDevice`.

@@ -395,7 +395,6 @@ kccl_result_t kccl_lpu_get_info(kccl_lpu_info_t* out) {
     if (!out) return KCCL_ERR_INVALID_ARGUMENT;
     const Config& c = hal_config();
     if (c.devices == 0) return KCCL_ERR_NOT_INITIALIZED;   // no communicator yet
-    out->backend     = backend_name(c.backend);
     out->reduce      = reduce_name(c.reduce);
     out->p2p         = p2p_name(c.p2p);
     out->hw_contract = c.hw_contract;

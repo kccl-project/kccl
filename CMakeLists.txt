@@ -299,7 +299,9 @@ if(KCCL_BUILD_LPU_PLUGIN)
         unset(hart_DIR CACHE)
     endif()
     # No version pin: the package's version does not follow the SDK release.
-    find_package(hart CONFIG REQUIRED PATHS "${HART_PACKAGE_DIR}/cmake" NO_DEFAULT_PATH)
+    # The plugin runs on LPUs only, so the prefix must ship the hw backend.
+    find_package(hart CONFIG REQUIRED COMPONENTS hw
+                 PATHS "${HART_PACKAGE_DIR}/cmake" NO_DEFAULT_PATH)
     set(_KCCL_HART_PACKAGE_DIR_USED "${HART_PACKAGE_DIR}" CACHE INTERNAL "")
 
     add_library(kccl_plugin_lpu SHARED
@@ -312,20 +314,11 @@ if(KCCL_BUILD_LPU_PLUGIN)
     # kccl: the plugin asks the framework for ranks, devices and the bootstrap.
     target_link_libraries(kccl_plugin_lpu PRIVATE kccl hart::ha_hart Threads::Threads)
 
-    # The backend when HA_BACKEND is unset, where the prefix settles it: a
-    # host-mock build, or a prefix with one backend.  A prefix serving several
-    # (HART_BUILD_BACKEND=all) runs a default the package does not publish,
-    # so the plugin then asks for HA_BACKEND instead of guessing.
-    list(LENGTH hart_BACKENDS _lpu_nbackends)
-    if(hart_HOST_MOCK)
-        set(_lpu_backend host)
-    elseif(_lpu_nbackends EQUAL 1)
-        set(_lpu_backend ${hart_BACKENDS})
-    else()
-        set(_lpu_backend "")
+    # A prefix with only the hw backend runs it without HA_BACKEND; with more,
+    # its default is not published, so the plugin asks for HA_BACKEND=hw.
+    if(hart_BACKENDS STREQUAL "hw")
+        target_compile_definitions(kccl_plugin_lpu PRIVATE KCCL_LPU_HART_HW_ONLY=1)
     endif()
-    target_compile_definitions(kccl_plugin_lpu PRIVATE
-        KCCL_LPU_DEFAULT_BACKEND="${_lpu_backend}")
 
     if(KCCL_LPU_LEGATO_BIN_DIR)
         set(_lpu_kernels "")
@@ -351,11 +344,8 @@ if(KCCL_BUILD_LPU_PLUGIN)
     install(FILES src/plugins/lpu/kccl_plugin_lpu_ext.h
         DESTINATION include/kccl
     )
-    if(NOT _lpu_backend)
-        set(_lpu_backend "none; set HA_BACKEND at run time")
-    endif()
-    message(STATUS "[KCCL] LPU plugin: HART ${hart_PREFIX_DIR} (backends: ${hart_BACKENDS}, "
-                   "default: ${_lpu_backend}), kernels: ${KCCL_LPU_LEGATO_BIN_DIR}")
+    message(STATUS "[KCCL] LPU plugin: HART ${hart_PREFIX_DIR} (backends: ${hart_BACKENDS}), "
+                   "kernels: ${KCCL_LPU_LEGATO_BIN_DIR}")
 endif()
 
 # ─────────────────────────────────────────────────────────────────────────────

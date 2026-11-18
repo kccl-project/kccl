@@ -183,8 +183,8 @@ static void test_allreduce(rank_ctx_t* c) {
     /* With the default caps 512, 2560 and 66048 B are one-shot, 524800 B is
      * two-shot at N=3,4, 1049088 B (2049 rows) one-shot at N=2 and ring above,
      * and 3 MiB ring everywhere; under _ring, 2560 B leaves chunks short or
-     * empty once rounded to rows.  On sim or hw, the 3 MiB ring chunks and the
-     * 2049-row one-shot take several 1024-row launches per reduce. */
+     * empty once rounded to rows.  With the kernels, the 3 MiB ring chunks and
+     * the 2049-row one-shot take several 1024-row launches per reduce. */
     static const size_t small[] = { ROW, 2560, 66048 };
     static const size_t large[] = { 524800, 1049088, 3u << 20 };
     static const struct { kccl_dtype_t dt; kccl_reduce_op_t op; } types[] = {
@@ -193,7 +193,7 @@ static void test_allreduce(rank_ctx_t* c) {
         { KCCL_DTYPE_FLOAT16,  KCCL_REDUCE_PROD },
         { KCCL_DTYPE_BFLOAT16, KCCL_REDUCE_PROD },
     };
-    /* Only a host reduce takes these. */
+    /* Only a staged reduce takes these. */
     static const struct { kccl_dtype_t dt; kccl_reduce_op_t op; } host_types[] = {
         { KCCL_DTYPE_FLOAT32,  KCCL_REDUCE_SUM },
         { KCCL_DTYPE_INT32,    KCCL_REDUCE_SUM },
@@ -468,8 +468,6 @@ static void run(int n, int same_dev) {
 
     kccl_lpu_counts_t k;
     kccl_lpu_get_counts(&k);
-    kccl_lpu_info_t info;
-    kccl_lpu_get_info(&info);
     printf("  nranks=%d %s: local copies=%ld relayed=%ld reduces=%ld launches=%ld\n", n,
            same_dev ? "on one LPU" : "one LPU each", k.copy_local, k.copy_relay, k.reduce,
            k.launches);
@@ -478,8 +476,8 @@ static void run(int n, int same_dev) {
         EXPECT(-1, same_dev ? k.copy_relay == 0 : k.copy_relay > 0,
                "%ld relayed copies", k.copy_relay);
     }
-    EXPECT(-1, strcmp(info.backend, "host") != 0 || k.launches == 0,
-           "%ld kernel launches on host-mock", k.launches);
+    EXPECT(-1, g_kernel || k.launches == 0,
+           "%ld kernel launches with staged reductions", k.launches);
     /* Ranges longer than one launch must have been split. */
     EXPECT(-1, !g_kernel || n == 1 || k.launches > k.reduce,
            "%ld launches for %ld reduces", k.launches, k.reduce);
@@ -508,7 +506,7 @@ int main(int argc, char** argv) {
         fprintf(stderr, "  [FAIL] no plugin configuration\n");
         return 1;
     }
-    printf("  backend=%s reduce=%s%s p2p=%s devices=%d\n", info.backend, info.reduce,
+    printf("  reduce=%s%s p2p=%s devices=%d\n", info.reduce,
            info.hw_contract ? " (device contract)" : "", info.p2p, info.devices);
     /* The run checks what it was configured for, not what the plugin says. */
     EXPECT(-1, !want_reduce || !strcmp(info.reduce, want_reduce),

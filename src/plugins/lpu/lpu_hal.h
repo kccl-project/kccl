@@ -16,12 +16,10 @@ namespace kccl_lpu {
  * hal_init() refuses a device whose geometry gives another value. */
 constexpr size_t kRow = 512;
 
-enum class Backend { Host, Sim, Hw };
-enum class ReduceMode { Kernel, Host, Staged };
+enum class ReduceMode { Kernel, Staged };
 enum class P2pMode { Relay, Direct };
 
 struct Config {
-    Backend    backend;
     ReduceMode reduce;
     P2pMode    p2p;
     bool       hw_contract;   // reduce takes only what the LPU kernels take
@@ -68,7 +66,6 @@ struct Counts { long copy_local, copy_relay, copy_direct, reduce, launches; };
 Counts hal_counts();
 void hal_reset_counts();
 
-const char* backend_name(Backend b);
 const char* reduce_name(ReduceMode m);
 const char* p2p_name(P2pMode m);
 

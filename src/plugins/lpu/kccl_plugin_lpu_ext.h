@@ -36,8 +36,7 @@ void* kccl_lpu_ptr(void* dev, size_t off);
 
 /* How the plugin runs; valid once a communicator exists. */
 typedef struct {
-    const char* backend;     /* "host" (HART host-mock), "sim" or "hw" */
-    const char* reduce;      /* "kernel", "host" or "staged" */
+    const char* reduce;      /* "kernel" or "staged" */
     const char* p2p;         /* "relay" or "direct" */
     int         hw_contract; /* 1: reduce accepts only what the LPU kernels do */
     int         devices;     /* HaGetDeviceCount() */
