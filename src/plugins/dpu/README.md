@@ -15,11 +15,11 @@ KCCL core ── kccl_plugin_ops_t ── kccl_plugin_dpu.c   common layer, CPU 
 | `dpu_rdma.c`, `dpu_rdma.h` | RDMA transport and its contract (internal) |
 | `kccl_plugin_dpu_ext.h` | Application API: `kccl_dpu_init/bootstrap/finalize` (installed) |
 
-## Quick start
+## Usage
 
-Build with `-DKCCL_BUILD_DPU_PLUGIN=ON`. The RDMA transport is included when
-libibverbs (rdma-core v32+) is found; `-DKCCL_DPU_WITH_RDMA=OFF` leaves it
-out.
+Host setup (RoCE ports, congestion control), running the examples and
+troubleshooting are in the user guide, [docs/dpu_plugin.md](../../../docs/dpu_plugin.md)
+(Korean). In short:
 
 ```c
 #include <kccl/kccl.h>
@@ -34,25 +34,15 @@ kccl_comm_destroy(comm);
 kccl_dpu_finalize();
 ```
 
+- Build with `-DKCCL_BUILD_DPU_PLUGIN=ON`. The RDMA transport is included when
+  libibverbs (rdma-core v32+) is found; `-DKCCL_DPU_WITH_RDMA=OFF` leaves it
+  out, and without `kccl_dpu_init()` the plugin runs its in-process CPU
+  fallback.
 - `recvbuf` becomes the window peers write into; collectives receive into it
   (AllGather/AllToAll: `nranks * count` elements; ReduceScatter: a separate
-  output buffer).
-- Set `cfg.max_buffer_size` to at least the largest message.
+  output buffer). Set `cfg.max_buffer_size` to at least the largest message.
 - Take the ops from the linked plugin, not `kccl_plugin_load()`, so that both
   refer to the same loaded copy.
-- Without `kccl_dpu_init()`, the plugin runs its in-process CPU fallback.
-
-Try it across two hosts (`examples/dpu_collectives_mpi.c` checks every
-collective and prints bandwidth):
-
-```sh
-mpirun -np 2 -H hostA,hostB -x KCCL_DPU_IB_DEV=<dev> ./examples/dpu_collectives_mpi
-```
-
-Run each rank on the NUMA node of its device (`cat
-/sys/class/infiniband/<dev>/device/numa_node`), e.g. `mpirun --bind-to none
-... numactl --cpunodebind=<node> --membind=<node> ./app`. The plugin warns
-when a rank cannot run there; crossing sockets costs bandwidth.
 
 ## RDMA transport
 
