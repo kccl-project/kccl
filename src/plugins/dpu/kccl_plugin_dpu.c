@@ -20,6 +20,7 @@
 #include <pthread.h>
 #include <time.h>
 #include <sched.h>
+#include <sys/mman.h>
 
 #include "kccl/kccl_primitives.h"
 #include "kccl/kccl_types.h"
@@ -346,14 +347,26 @@ static void rdma_dereg(dpu_memory_t* m) {
     rdma_dereg_ptr(m->ptr, m->size, m->rdma_mh);
 }
 
+#define DPU_HUGE_BYTES     ((size_t)2 << 20)
+#define DPU_HUGE_MIN_BYTES ((size_t)64 << 20)
+
 static kccl_result_t dpu_mem_alloc(kccl_memory_t* handle_out,
                                     size_t size, kccl_mem_flags_t flags) {
     dpu_memory_t* m = calloc(1, sizeof(dpu_memory_t));
     if (!m) return KCCL_ERR_OUT_OF_MEMORY;
 
     (void)flags;
-    if (posix_memalign(&m->ptr, 4096, size)) { free(m); return KCCL_ERR_OUT_OF_MEMORY; }
-    memset(m->ptr, 0, size);
+    /* Large buffers on whole 2 MiB pages, so the NIC can map them in
+     * huge pages (see dpu_rdma.c, prefer_huge_pages). */
+    const int huge = size >= DPU_HUGE_MIN_BYTES && dpu_huge_pages_enabled();
+    if (huge && size > SIZE_MAX - (DPU_HUGE_BYTES - 1)) { free(m); return KCCL_ERR_OUT_OF_MEMORY; }
+    const size_t bytes = huge ? (size + DPU_HUGE_BYTES - 1) & ~(DPU_HUGE_BYTES - 1) : size;
+    if (posix_memalign(&m->ptr, huge ? DPU_HUGE_BYTES : 4096, bytes)) {
+        free(m);
+        return KCCL_ERR_OUT_OF_MEMORY;
+    }
+    if (huge) (void)madvise(m->ptr, bytes, MADV_HUGEPAGE);
+    memset(m->ptr, 0, bytes);
 
     m->size = size;
     kccl_result_t r = rdma_reg(m);

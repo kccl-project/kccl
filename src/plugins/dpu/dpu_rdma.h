@@ -23,8 +23,15 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 #include "kccl/kccl.h"
+
+/* KCCL_DPU_HUGE_PAGES=0 leaves buffers on the pages the caller gave them. */
+static inline int dpu_huge_pages_enabled(void) {
+    const char* e = getenv("KCCL_DPU_HUGE_PAGES");
+    return !(e && *e == '0');
+}
 
 #ifdef KCCL_DPU_HAVE_RDMA
 
