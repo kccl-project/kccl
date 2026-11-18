@@ -129,6 +129,35 @@ target_include_directories(test_alltoall_nranks PRIVATE ${CMAKE_SOURCE_DIR}/incl
 add_test(NAME test_alltoall_nranks COMMAND test_alltoall_nranks)
 set_tests_properties(test_alltoall_nranks PROPERTIES TIMEOUT 120)
 
+# Traced AllToAll (CPU): signals not posted, so never paced
+add_library(kccl_trace_plugin SHARED kccl_trace_plugin.c)
+target_include_directories(kccl_trace_plugin PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_link_libraries(kccl_trace_plugin PRIVATE ${CMAKE_DL_LIBS})
+add_executable(test_alltoall_trace test_alltoall_trace.c)
+target_link_libraries(test_alltoall_trace PRIVATE
+    kccl kccl_plugin_cpu kccl_trace_plugin Threads::Threads)
+target_include_directories(test_alltoall_trace PRIVATE ${CMAKE_SOURCE_DIR}/include)
+add_test(NAME test_alltoall_trace COMMAND test_alltoall_trace)
+set_tests_properties(test_alltoall_trace PROPERTIES TIMEOUT 120)
+
+# Traced AllToAll on the DPU plugin's CPU fallback: posted signals, paced
+if(TARGET kccl_plugin_dpu)
+    add_executable(test_alltoall_dpu test_alltoall_trace.c)
+    target_compile_definitions(test_alltoall_dpu PRIVATE TRACE_DPU)
+    target_link_libraries(test_alltoall_dpu PRIVATE
+        kccl kccl_plugin_dpu kccl_trace_plugin Threads::Threads)
+    target_include_directories(test_alltoall_dpu PRIVATE
+        ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src/plugins/dpu)
+    add_test(NAME test_alltoall_dpu COMMAND test_alltoall_dpu)
+    set_tests_properties(test_alltoall_dpu PROPERTIES TIMEOUT 120)
+    add_test(NAME test_alltoall_dpu_min64k COMMAND test_alltoall_dpu)
+    set_tests_properties(test_alltoall_dpu_min64k PROPERTIES TIMEOUT 120
+                         ENVIRONMENT "KCCL_ALLTOALL_PAIRWISE_MIN=65536")
+    add_test(NAME test_alltoall_dpu_nopace COMMAND test_alltoall_dpu)
+    set_tests_properties(test_alltoall_dpu_nopace PROPERTIES TIMEOUT 120
+                         ENVIRONMENT "KCCL_ALLTOALL_PAIRWISE_MIN=0")
+endif()
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Test: KCCL_REDUCE_AVG for 2-5 pthread ranks (CPU)
 # ─────────────────────────────────────────────────────────────────────────────

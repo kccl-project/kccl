@@ -654,6 +654,13 @@ kccl_result_t kccl_alltoall(
 );
 ```
 
+모든 rank가 등록한 윈도는 `nranks * count` 원소 이상이어야 한다. peer의 청크는 윈도에
+도착하고, `recvbuf`가 윈도가 아니면 끝에 `recvbuf`로 복사된다. 윈도를 `recvbuf`로 쓰면
+이 복사가 없다. 윈도가 아닌 `recvbuf`는 윈도와 겹치면 안 되고, rank가 자기 윈도를
+등록했어야 한다(`kccl_comm_exchange_peer_info` 등). GPU communicator에서는
+`recvbuf`가 윈도여야 한다(아니면 `KCCL_ERR_NOT_SUPPORTED`). 3 rank 이상에서 큰 청크의 전송 순서는 `KCCL_ALLTOALL_PAIRWISE_MIN`으로
+조정한다([3.6 AllToAll](primitives_and_collectives.md#36-alltoall) 참고).
+
 **예제: 4 ranks, 각 쌍당 2 원소 교환**
 
 ```c

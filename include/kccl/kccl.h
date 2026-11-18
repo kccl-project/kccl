@@ -400,6 +400,12 @@ kccl_result_t kccl_reduce(
 /**
  * AllToAll: each rank sends unique data to every other rank.
  *
+ * Every rank's registered window must hold nranks * count elements; peers'
+ * blocks land there and are copied to recvbuf when recvbuf is not the window.
+ * Such a recvbuf must not overlap the window, and the rank must have
+ * registered its own window.  On GPU communicators recvbuf must be the
+ * window; a different one returns KCCL_ERR_NOT_SUPPORTED.
+ *
  * Primitives used: put, signal, wait
  */
 kccl_result_t kccl_alltoall(

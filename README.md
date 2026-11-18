@@ -539,6 +539,7 @@ Core library (`libkccl`):
 | `KCCL_PIPELINE_MB` | `0` | Piece size, in MB, for overlapping reduce with transfer inside a ring step; `0` disables |
 | `KCCL_RING_PROFILE` | `0` | Print per-step timing of the ring AllReduce |
 | `KCCL_RH_DEBUG` | unset | Trace the recursive-halving small-message path |
+| `KCCL_ALLTOALL_PAIRWISE_MIN` | `1048576` (1 MiB) | Smallest AllToAll chunk, in bytes, sent to one peer per step on three or more ranks when the plugin posts signals; `0` disables. Pacing avoids incast on large chunks but can cost about 10% near the threshold |
 
 GPU plugin:
 
