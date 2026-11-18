@@ -130,6 +130,15 @@ static kccl_result_t check_host_reduce_dtype(const kccl_comm_impl_t* comm,
     }
 }
 
+/* AVG is scaled on the host after the exchange, so it needs host buffers. */
+static kccl_result_t check_avg(const kccl_comm_impl_t* comm, kccl_reduce_op_t op)
+{
+    if (comm->device_type != KCCL_DEVICE_GPU || op != KCCL_REDUCE_AVG)
+        return KCCL_SUCCESS;
+    fprintf(stderr, "[KCCL] KCCL_REDUCE_AVG is not supported on GPU communicators\n");
+    return KCCL_ERR_NOT_SUPPORTED;
+}
+
 /* Host reduces and copies smaller than this stay on the calling thread. */
 #define KCCL_HOST_PAR_MIN (256u << 10)
 
@@ -207,6 +216,39 @@ static void host_copy(kccl_comm_impl_t* comm, void* dst, const void* src,
     }
     host_job_t j = { dst, src, 1, KCCL_DTYPE_INT8, KCCL_REDUCE_SUM };
     host_run(comm, host_copy_part, &j, bytes, 64);
+}
+
+typedef struct {
+    void*        buf;
+    kccl_dtype_t dtype;
+    int          n;
+} avg_job_t;
+
+static void avg_scale_part(void* arg, size_t lo, size_t hi) {
+    const avg_job_t* j = arg;
+    if (j->dtype == KCCL_DTYPE_FLOAT32) {
+        const float inv = 1.0f / (float)j->n;
+        float* f = j->buf;
+        for (size_t i = lo; i < hi; i++) f[i] *= inv;
+    } else {
+        const double inv = 1.0 / j->n;
+        double* d = j->buf;
+        for (size_t i = lo; i < hi; i++) d[i] *= inv;
+    }
+}
+
+/* KCCL_REDUCE_AVG: divide a summed float buffer by n; other dtypes keep the sum. */
+static void avg_scale(kccl_comm_impl_t* comm, void* buf, size_t count,
+                      kccl_dtype_t dtype, int n)
+{
+    if (dtype != KCCL_DTYPE_FLOAT32 && dtype != KCCL_DTYPE_FLOAT64) return;
+    avg_job_t j = { buf, dtype, n };
+    const size_t elem_size = kccl_dtype_size(dtype);
+    if (count * elem_size < KCCL_HOST_PAR_MIN) {
+        avg_scale_part(&j, 0, count);
+        return;
+    }
+    host_run(comm, avg_scale_part, &j, count, 64 / elem_size);
 }
 
 /* Dissemination barrier: round k signals rank + 2^k and waits for rank - 2^k.
@@ -765,17 +807,8 @@ static kccl_result_t kccl_allreduce_ring_phases(
     /* ── AVG post-processing ──
      * Only a complete AllReduce has the whole buffer to scale.  A half-ring
      * caller divides once, after its own inter-node exchange. */
-    if (op == KCCL_REDUCE_AVG && do_rs && do_ag) {
-        if (dtype == KCCL_DTYPE_FLOAT32) {
-            float inv = 1.0f / nranks;
-            float* f = (float*)recvbuf;
-            for (size_t i = 0; i < count; i++) f[i] *= inv;
-        } else if (dtype == KCCL_DTYPE_FLOAT64) {
-            double inv = 1.0 / nranks;
-            double* d = (double*)recvbuf;
-            for (size_t i = 0; i < count; i++) d[i] *= inv;
-        }
-    }
+    if (op == KCCL_REDUCE_AVG && do_rs && do_ag)
+        avg_scale(comm, recvbuf, count, dtype, nranks);
 
 cleanup:
     /* On an error nothing may still read our buffers after we return. */
@@ -1027,17 +1060,7 @@ static kccl_result_t kccl_allreduce_rh(
     }
 
     /* ── AVG post-processing ── */
-    if (op == KCCL_REDUCE_AVG) {
-        if (dtype == KCCL_DTYPE_FLOAT32) {
-            float inv = 1.0f / nranks;
-            float* f = (float*)recvbuf;
-            for (size_t i = 0; i < count; i++) f[i] *= inv;
-        } else if (dtype == KCCL_DTYPE_FLOAT64) {
-            double inv = 1.0 / nranks;
-            double* d = (double*)recvbuf;
-            for (size_t i = 0; i < count; i++) d[i] *= inv;
-        }
-    }
+    if (op == KCCL_REDUCE_AVG) avg_scale(comm, recvbuf, count, dtype, nranks);
 
 cleanup:
     if (tmp_malloced) free(tmp);
@@ -1520,6 +1543,8 @@ kccl_result_t kccl_allreduce(
 {
     kccl_comm_impl_t* comm = C(comm_h);
     if (!comm) return KCCL_ERR_INVALID_ARGUMENT;
+    kccl_result_t avg_ret = check_avg(comm, op);
+    if (avg_ret != KCCL_SUCCESS) return avg_ret;
 
     const int    nranks = comm->nranks;
     const size_t total  = count * kccl_dtype_size(dtype);
@@ -2926,6 +2951,14 @@ static kccl_result_t hier_pipelined(const void* sendbuf, void* recvbuf, void* wo
     return ret;
 }
 
+/* Ranks in the whole hierarchy, as seen by a rank that enters every level. */
+static int hier_nranks(const kccl_comm_t* level_comms, int nlevels)
+{
+    int n = 1;
+    for (int l = 0; l < nlevels; l++) n *= C(level_comms[l])->nranks;
+    return n;
+}
+
 kccl_result_t kccl_allreduce_hier(
     const void* sendbuf, void* recvbuf, void* workbuf,
     size_t count, kccl_dtype_t dtype, kccl_reduce_op_t op,
@@ -2941,8 +2974,10 @@ kccl_result_t kccl_allreduce_hier(
     for (int l = 0; l < nlevels; l++) {
         kccl_comm_impl_t* c = C(level_comms[l]);
         if (!c) return KCCL_ERR_INVALID_ARGUMENT;
+        kccl_result_t dt_ret = check_avg(c, op);
+        if (dt_ret != KCCL_SUCCESS) return dt_ret;
         if (c->nranks == 1) continue;
-        kccl_result_t dt_ret = check_host_reduce_dtype(c, dtype);
+        dt_ret = check_host_reduce_dtype(c, dtype);
         if (dt_ret != KCCL_SUCCESS) return dt_ret;
     }
 
@@ -3023,7 +3058,11 @@ kccl_result_t kccl_allreduce_hier(
         ret = hier_pipelined(sendbuf, recvbuf, work, total, dtype, op,
                              level_comms, nlevels, npl ? npl : nlevels,
                              nsl, use_dev, zc, stream);
-        goto avg;
+        /* Scales the whole buffer on every rank; the sequential path scales
+         * only the range each rank owns. */
+        if (ret == KCCL_SUCCESS && op == KCCL_REDUCE_AVG)
+            avg_scale(c0, recvbuf, count, dtype, hier_nranks(level_comms, nlevels));
+        goto done;
     }
 
     size_t   offs[KCCL_MAX_TOPO_LEVELS], lens[KCCL_MAX_TOPO_LEVELS];
@@ -3094,6 +3133,11 @@ kccl_result_t kccl_allreduce_hier(
             host_copy(c0, (char*)recvbuf + off, (char*)work + off, len);
         PROF_ADD(tl_prof.seed_us, t_seed);
         if (ret != KCCL_SUCCESS) goto done;
+        /* Scale here, once: a rank that handed off has only placeholders for
+         * the deeper levels, and receives this range already scaled. */
+        if (op == KCCL_REDUCE_AVG)
+            avg_scale(c0, (char*)recvbuf + off, len / elem_size, dtype,
+                      hier_nranks(level_comms, nlevels));
     }
 
     /* ── Unwind: AllGather (or proxy broadcast), slowest level first ── */
@@ -3117,17 +3161,6 @@ kccl_result_t kccl_allreduce_hier(
                                 dtype, stream);
         PROF_ADD(tl_prof.ag_us[l], t_ag);
         if (ret != KCCL_SUCCESS) goto done;
-    }
-
-avg:
-    if (ret == KCCL_SUCCESS && op == KCCL_REDUCE_AVG && !use_dev) {
-        if (dtype == KCCL_DTYPE_FLOAT32) {
-            int n = 1;
-            for (int l = 0; l < nlevels; l++) n *= C(level_comms[l])->nranks;
-            float inv = 1.0f / (float)n;
-            float* f = (float*)recvbuf;
-            for (size_t i = 0; i < count; i++) f[i] *= inv;
-        }
     }
 
 done:
@@ -3284,7 +3317,8 @@ kccl_result_t kccl_reducescatter(
     const size_t elem_size  = kccl_dtype_size(dtype);
     const size_t chunk      = count * elem_size;           /* per-rank chunk */
     const size_t total      = (size_t)nranks * chunk;
-    kccl_result_t ret       = KCCL_SUCCESS;
+    kccl_result_t ret       = check_avg(comm, op);
+    if (ret != KCCL_SUCCESS) return ret;
 
     if (nranks == 1) {
         if (comm->device_type == KCCL_DEVICE_GPU && comm->ops->mem_copy)
@@ -3356,10 +3390,12 @@ kccl_result_t kccl_reducescatter(
                           comm->recv_counters[recv_from], KCCL_WAIT_TIMEOUT_US, stream);
     if (ret != KCCL_SUCCESS) return ret;
     const void* mine = (char*)comm->own_buf + (size_t)rank * chunk;
-    if (recvbuf == mine) return KCCL_SUCCESS;
-    if (comm->device_type == KCCL_DEVICE_GPU && comm->ops->mem_copy)
-        return comm->ops->mem_copy(recvbuf, mine, chunk);
-    memmove(recvbuf, mine, chunk);
+    if (recvbuf != mine) {
+        if (comm->device_type == KCCL_DEVICE_GPU && comm->ops->mem_copy)
+            return comm->ops->mem_copy(recvbuf, mine, chunk);
+        memmove(recvbuf, mine, chunk);
+    }
+    if (op == KCCL_REDUCE_AVG) avg_scale(comm, recvbuf, count, dtype, nranks);
     return KCCL_SUCCESS;
 }
 
@@ -3443,7 +3479,8 @@ kccl_result_t kccl_reduce(
     const int    rank   = comm->rank;
     const int    nranks = comm->nranks;
     const size_t sz     = count * kccl_dtype_size(dtype);
-    kccl_result_t ret   = KCCL_SUCCESS;
+    kccl_result_t ret   = check_avg(comm, op);
+    if (ret != KCCL_SUCCESS) return ret;
 
     if (nranks == 1) {
         if (sendbuf != recvbuf) memcpy(recvbuf, sendbuf, sz);
@@ -3491,6 +3528,7 @@ kccl_result_t kccl_reduce(
                 if (src == last) host_copy(comm, recvbuf, comm->scratch_ptr, sz);
             }
         }
+        if (op == KCCL_REDUCE_AVG) avg_scale(comm, recvbuf, count, dtype, nranks);
     } else {
         if (!comm->peer_bufs[root]) {
             fprintf(stderr, "[KCCL] reduce: peer_bufs[root=%d] not set.\n", root);

@@ -233,6 +233,11 @@ kccl_result_t kccl_mem_deregister(kccl_memory_t handle);
  * Algorithm: Ring-AllReduce (default) or Recursive Halving-Doubling
  * Primitives used: put, get, signal, wait, reduce
  *
+ * KCCL_REDUCE_AVG, here and in kccl_reduce, kccl_reducescatter and
+ * kccl_allreduce_hier, returns the mean for FLOAT32/FLOAT64 and the sum for
+ * integer types.  It needs host memory: GPU communicators return
+ * KCCL_ERR_NOT_SUPPORTED.
+ *
  * @param sendbuf  Input buffer
  * @param recvbuf  Output buffer (can alias sendbuf for in-place)
  * @param count    Number of elements

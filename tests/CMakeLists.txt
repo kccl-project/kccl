@@ -80,7 +80,7 @@ set_tests_properties(test_cpu_put_pool_1thread PROPERTIES TIMEOUT 120
 
 if(TARGET kccl_plugin_dpu)
     add_executable(test_allreduce_hier_dpu test_allreduce_hier_dpu.c)
-    target_link_libraries(test_allreduce_hier_dpu PRIVATE kccl kccl_plugin_dpu Threads::Threads)
+    target_link_libraries(test_allreduce_hier_dpu PRIVATE kccl kccl_plugin_dpu Threads::Threads m)
     target_include_directories(test_allreduce_hier_dpu PRIVATE
         ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src/plugins/dpu)
     add_test(NAME test_allreduce_hier_dpu COMMAND test_allreduce_hier_dpu)
@@ -88,6 +88,9 @@ if(TARGET kccl_plugin_dpu)
     add_test(NAME test_allreduce_hier_dpu_2shot COMMAND test_allreduce_hier_dpu)
     set_tests_properties(test_allreduce_hier_dpu_2shot PROPERTIES TIMEOUT 120
                          ENVIRONMENT "KCCL_HIER_PIPELINE=2;KCCL_HIER_ALGO=2shot")
+    add_test(NAME test_allreduce_hier_dpu_pipelined COMMAND test_allreduce_hier_dpu)
+    set_tests_properties(test_allreduce_hier_dpu_pipelined PROPERTIES TIMEOUT 120
+                         ENVIRONMENT "KCCL_HIER_PIPELINE=2")
 endif()
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -125,6 +128,15 @@ target_link_libraries(test_alltoall_nranks PRIVATE kccl kccl_plugin_cpu Threads:
 target_include_directories(test_alltoall_nranks PRIVATE ${CMAKE_SOURCE_DIR}/include)
 add_test(NAME test_alltoall_nranks COMMAND test_alltoall_nranks)
 set_tests_properties(test_alltoall_nranks PROPERTIES TIMEOUT 120)
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Test: KCCL_REDUCE_AVG for 2-5 pthread ranks (CPU)
+# ─────────────────────────────────────────────────────────────────────────────
+add_executable(test_avg_nranks test_avg_nranks.c)
+target_link_libraries(test_avg_nranks PRIVATE kccl kccl_plugin_cpu Threads::Threads m)
+target_include_directories(test_avg_nranks PRIVATE ${CMAKE_SOURCE_DIR}/include)
+add_test(NAME test_avg_nranks COMMAND test_avg_nranks)
+set_tests_properties(test_avg_nranks PROPERTIES TIMEOUT 120)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Benchmark: INTER-NODE primitive dispatch overhead (raw ibverbs vs. ops->*)
