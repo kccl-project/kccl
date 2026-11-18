@@ -379,7 +379,39 @@ typedef struct kccl_plugin_ext_s {
     kccl_result_t (*signal_post)(kccl_channel_t channel, int dst_rank,
                                  kccl_semaphore_t sem, kccl_stream_t stream);
     kccl_result_t (*flush)(kccl_channel_t channel, int dst_rank);
+
+    /* v2 fields are read only when `size` covers them (KCCL_PLUGIN_EXT_HAS).
+     * CAP_DEVICE_MEM: the host must not touch the buffers, so data moves only
+     * through put/mem_copy/reduce, and AVG, kccl_reduce and the hierarchical
+     * AllReduce return KCCL_ERR_NOT_SUPPORTED.  Requires mem_copy; mem_alloc
+     * must refuse KCCL_MEM_HOST, so an older core fails kccl_comm_create. */
+    uint64_t caps;   /* KCCL_PLUGIN_CAP_* */
+
+    /* Granule in bytes of copies and reductions; 0 or 1 means none.  Offsets
+     * and lengths the framework passes are multiples of it, and a collective
+     * that cannot meet it returns KCCL_ERR_NOT_SUPPORTED.  A multiple of 8;
+     * requires CAP_DEVICE_MEM and a non-GPU device type. */
+    size_t align_bytes;
+
+    /* Address of logical byte `off` of the buffer at `base`, local or peer;
+     * NULL means base + off.  Must compose (ptr_add(ptr_add(b, x), y) ==
+     * ptr_add(b, x + y)), be monotonic in `off` and be exact at multiples of
+     * align_bytes.  Same requirements as align_bytes. */
+    void* (*ptr_add)(kccl_comm_t comm, void* base, size_t off);
+
+    /* Can reduce() combine `dtype` with `op`?  Returns KCCL_SUCCESS or
+     * KCCL_ERR_NOT_SUPPORTED, the same on every rank; asked before any signal
+     * so all ranks refuse together.  NULL means every pair.  Not consulted for
+     * a GPU plugin. */
+    kccl_result_t (*reduce_supported)(kccl_dtype_t dtype, kccl_reduce_op_t op);
 } kccl_plugin_ext_t;
+
+/* Buffers are device memory — see kccl_plugin_ext_t::caps. */
+#define KCCL_PLUGIN_CAP_DEVICE_MEM 0x1u
+
+/* Does a plugin's ext struct, `size` bytes long, include `field`? */
+#define KCCL_PLUGIN_EXT_HAS(ext, field)                                     \
+    ((ext)->size >= offsetof(kccl_plugin_ext_t, field) + sizeof((ext)->field))
 
 typedef const kccl_plugin_ext_t* (*kccl_plugin_ext_fn)(void);
 #define KCCL_PLUGIN_EXT_SYMBOL "kccl_plugin_ext"

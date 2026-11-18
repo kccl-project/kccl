@@ -81,6 +81,15 @@ typedef struct kccl_comm_s {
     /* Optional plugin extensions (kccl_plugin_ext_t), NULL if none. */
     const kccl_plugin_ext_t* ext;
 
+    /* What the collectives need from `ext`, resolved once at kccl_comm_create
+     * so the hot paths do not re-check ext->size.  Defaults reproduce the
+     * behaviour from before the fields existed. */
+    int    has_posted;   /* ext->signal_post and ext->flush are both set */
+    int    device_mem;   /* buffers are device memory: GPU, or CAP_DEVICE_MEM */
+    size_t align;        /* copy/reduce granule in bytes; 1 = none */
+    void* (*ptr_add)(kccl_comm_t comm, void* base, size_t off);   /* NULL = linear */
+    kccl_result_t (*reduce_supported)(kccl_dtype_t dtype, kccl_reduce_op_t op);
+
     /* Host reduce/copy threads, started on first use (kccl_comm_host_run). */
     struct kccl_host_pool* host_pool;
     int                host_pool_tried;
