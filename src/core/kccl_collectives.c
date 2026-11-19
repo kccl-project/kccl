@@ -1163,7 +1163,8 @@ cleanup:
  *
  * KCCL_ONESHOT_MAX / KCCL_TWOSHOT_MAX override the ceilings in bytes; 0
  * disables that schedule, and setting both to 0 keeps every message on the
- * ring. */
+ * ring.  KCCL_HOST_ONESHOT_MAX / KCCL_HOST_TWOSHOT_MAX do the same for host
+ * communicators whose plugin posts signals. */
 /* Read the override once and keep it.
  *
  * These are consulted once per peer per round, deep inside the path whose
@@ -1197,6 +1198,26 @@ static size_t twoshot_max(int nranks)
     if (v >= 0) return (size_t)v;
     return (nranks <= 2) ? (size_t)0              /* == ring + a barrier */
                          : (size_t)(1u << 20);    /* 1 MiB */
+}
+
+/* Ceilings for host-memory communicators, where the CPU reduces the inboxes.
+ * Capped by the GPU ceilings, so the inbox layout and
+ * kccl_allreduce_direct_reserve() stay the same. */
+static size_t host_oneshot_max(int nranks)
+{
+    static long long cached = -2;
+    long long v = env_override("KCCL_HOST_ONESHOT_MAX", &cached);
+    size_t m = v >= 0 ? (size_t)v : (nranks <= 2) ? (size_t)(64u << 10)
+                                                  : (size_t)(16u << 10);
+    return m < oneshot_max(nranks) ? m : oneshot_max(nranks);
+}
+
+static size_t host_twoshot_max(int nranks)
+{
+    static long long cached = -2;
+    long long v = env_override("KCCL_HOST_TWOSHOT_MAX", &cached);
+    size_t m = v >= 0 ? (size_t)v : 0;
+    return m < twoshot_max(nranks) ? m : twoshot_max(nranks);
 }
 
 /* Where the inbox area starts — a *fixed* offset, not one derived from the
@@ -1249,7 +1270,7 @@ static int oneshot_usable(const kccl_comm_impl_t* comm)
         return 0;
 
     size_t mine = comm->peer_buf_sizes[comm->rank];
-    if (!mine) mine = comm->cfg.max_buffer_size;
+    if (!mine) mine = comm->own_buf ? comm->own_buf_size : comm->cfg.max_buffer_size;
     if (mine < need) return 0;
 
     for (int q = 0; q < nranks; q++) {
@@ -1590,17 +1611,21 @@ kccl_result_t kccl_allreduce(
      * Deliberately capped.  Every large-message size is above both caps and
      * runs the ring unchanged.  AVG is excluded because its host-side rescale
      * would have to read device memory. */
-    if (comm->device_type == KCCL_DEVICE_GPU &&
-        op != KCCL_REDUCE_AVG && total > 0) {
-        const size_t os = oneshot_max(nranks);
-        const size_t ts = twoshot_max(nranks);
+    /* On the host, only transports that post signals (a network round trip
+     * per synchronisation) gain from fewer rounds; shared memory does not. */
+    const int direct = comm->device_type == KCCL_DEVICE_GPU || comm->ext;
+    if (direct && op != KCCL_REDUCE_AVG && total > 0) {
+        const int    gpu = comm->device_type == KCCL_DEVICE_GPU;
+        const size_t os  = gpu ? oneshot_max(nranks) : host_oneshot_max(nranks);
+        const size_t ts  = gpu ? twoshot_max(nranks) : host_twoshot_max(nranks);
         if (total <= (os > ts ? os : ts) && oneshot_usable(comm)) {
-            if (total <= os)
-                return kccl_allreduce_oneshot(sendbuf, recvbuf, count, dtype,
-                                              op, comm, stream);
-            if (total <= ts)
-                return kccl_allreduce_twoshot(sendbuf, recvbuf, count, dtype,
-                                              op, comm, stream);
+            kccl_result_t r = total <= os
+                ? kccl_allreduce_oneshot(sendbuf, recvbuf, count, dtype, op, comm, stream)
+                : kccl_allreduce_twoshot(sendbuf, recvbuf, count, dtype, op, comm, stream);
+            /* After a failure, puts may still read sendbuf. */
+            for (int q = 0; r != KCCL_SUCCESS && !gpu && q < nranks; q++)
+                if (q != comm->rank) (void)comm->ext->flush(comm->channels[q], q);
+            return r;
         }
     }
 

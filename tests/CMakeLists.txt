@@ -91,6 +91,13 @@ if(TARGET kccl_plugin_dpu)
     add_test(NAME test_allreduce_hier_dpu_pipelined COMMAND test_allreduce_hier_dpu)
     set_tests_properties(test_allreduce_hier_dpu_pipelined PROPERTIES TIMEOUT 120
                          ENVIRONMENT "KCCL_HIER_PIPELINE=2")
+
+    add_executable(test_allreduce_direct_dpu test_allreduce_direct_dpu.c)
+    target_link_libraries(test_allreduce_direct_dpu PRIVATE kccl kccl_plugin_dpu Threads::Threads)
+    target_include_directories(test_allreduce_direct_dpu PRIVATE
+        ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src/plugins/dpu)
+    add_test(NAME test_allreduce_direct_dpu COMMAND test_allreduce_direct_dpu)
+    set_tests_properties(test_allreduce_direct_dpu PROPERTIES TIMEOUT 120)
 endif()
 
 # ─────────────────────────────────────────────────────────────────────────────
