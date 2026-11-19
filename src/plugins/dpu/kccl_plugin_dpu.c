@@ -47,6 +47,10 @@ typedef struct kccl_memory_s {
 /* Per-communicator state shared by its own semaphore and its channels.
  * rcomm stays NULL until kccl_dpu_bootstrap(); until then the primitives
  * run the CPU fallback even with RDMA open. */
+#define DPU_STAGING_BYTES (4u << 20)
+#define DPU_STAGING_SLOTS 16
+#define DPU_STAGING_SLOT  (DPU_STAGING_BYTES / DPU_STAGING_SLOTS)
+
 typedef struct dpu_comm_ctx {
     struct dpu_comm_ctx* next;
     kccl_comm_t          comm;
@@ -57,7 +61,12 @@ typedef struct dpu_comm_ctx {
     void*                win_mh;
     char*                staging;      /* bounce buffer for unregistered memory */
     void*                staging_mh;
+    int                  slot_peer[DPU_STAGING_SLOTS];  /* peer + 1 a write may still read from */
+    dpu_rdma_mark_t      slot_mark[DPU_STAGING_SLOTS];
+    int                  next_slot;
 } dpu_comm_ctx_t;
+
+static kccl_result_t staging_idle(dpu_comm_ctx_t* x);
 
 typedef struct kccl_channel_s {
     int             peer_rank;
@@ -72,7 +81,6 @@ typedef struct kccl_semaphore_s {
     dpu_comm_ctx_t* ctx;             /* NULL without RDMA */
 } dpu_semaphore_t;
 
-#define DPU_STAGING_BYTES (4u << 20)
 
 /* Global plugin state */
 static struct {
@@ -181,6 +189,7 @@ static void ctx_release(dpu_comm_ctx_t* x) {
     }
     pthread_mutex_unlock(&g_dpu.lock);
     if (!last) return;
+    if (x->rcomm && x->staging) (void)staging_idle(x);
     if (x->rcomm) dpu_rdma_comm_close(x->rcomm);
     if (x->win_mh) rdma_dereg_ptr(x->win, x->win_size, x->win_mh);
     if (x->staging) {
@@ -488,30 +497,56 @@ static kccl_result_t dpu_sem_get_value(kccl_semaphore_t sem, uint64_t* val) {
  * RDMA data path
  * ========================================================================= */
 
-/* Unregistered sources go through the two halves of the staging buffer in
- * turn, so that copying one piece overlaps the write of the previous one. */
+/* Wait until no write still reads staging slot i. */
+static kccl_result_t slot_free(dpu_comm_ctx_t* x, int i) {
+    if (!x->slot_peer[i]) return KCCL_SUCCESS;
+    kccl_result_t r = dpu_rdma_wait_mark(x->rcomm, x->slot_peer[i] - 1, &x->slot_mark[i]);
+    if (r == KCCL_SUCCESS) x->slot_peer[i] = 0;
+    return r;
+}
+
+static kccl_result_t staging_idle(dpu_comm_ctx_t* x) {
+    kccl_result_t r = KCCL_SUCCESS;
+    for (int i = 0; i < DPU_STAGING_SLOTS && r == KCCL_SUCCESS; i++) r = slot_free(x, i);
+    return r;
+}
+
+/* Unregistered sources are copied through the staging slots in turn and
+ * written from there; a slot waits only for the write that last read it. */
 static kccl_result_t net_put(dpu_comm_ctx_t* x, int peer,
                              const char* src, char* dst, size_t size) {
     if (region_contains(src, size)) return dpu_rdma_put(x->rcomm, peer, src, dst, size);
-    const size_t half = DPU_STAGING_BYTES / 2;
-    kccl_result_t r = KCCL_SUCCESS;
-    for (size_t off = 0, i = 0; off < size && r == KCCL_SUCCESS; off += half, i++) {
-        const size_t n = size - off < half ? size - off : half;
-        char* buf = x->staging + (i & 1) * half;
+    for (size_t off = 0; off < size; ) {
+        const size_t n = size - off < DPU_STAGING_SLOT ? size - off : DPU_STAGING_SLOT;
+        const int i = x->next_slot;
+        kccl_result_t r = slot_free(x, i);
+        if (r != KCCL_SUCCESS) return r;
+        x->next_slot = (i + 1) % DPU_STAGING_SLOTS;
+        char* buf = x->staging + (size_t)i * DPU_STAGING_SLOT;
         memcpy(buf, src + off, n);
-        /* Completes the previous piece; the one before it, which used buf,
-         * completed here an iteration ago. */
-        r = dpu_rdma_quiesce(x->rcomm);
-        if (r == KCCL_SUCCESS) r = dpu_rdma_put(x->rcomm, peer, buf, dst + off, n);
+        dpu_rdma_mark_t before, after;
+        dpu_rdma_mark(x->rcomm, peer, &before);
+        r = dpu_rdma_put_part(x->rcomm, peer, buf, dst + off, n, off);
+        dpu_rdma_mark(x->rcomm, peer, &after);
+        int posted = 0;
+        for (int k = 0; k < DPU_RDMA_MAX_RAILS; k++) {
+            if (after.posted[k] == before.posted[k]) after.posted[k] = 0;
+            posted |= after.posted[k] != 0;
+        }
+        /* Only a slot some WR reads from has to be waited for. */
+        x->slot_peer[i] = posted ? peer + 1 : 0;
+        x->slot_mark[i] = after;
+        if (r != KCCL_SUCCESS) return r;
+        off += n;
     }
-    /* The next call starts over on the first half. */
-    if (r == KCCL_SUCCESS) r = dpu_rdma_quiesce(x->rcomm);
-    return r;
+    return KCCL_SUCCESS;
 }
 
 static kccl_result_t net_get(dpu_comm_ctx_t* x, int peer,
                              char* dst, const char* src, size_t size) {
     if (region_contains(dst, size)) return dpu_rdma_get(x->rcomm, peer, dst, src, size);
+    kccl_result_t ri = staging_idle(x);
+    if (ri != KCCL_SUCCESS) return ri;
     for (size_t off = 0; off < size; off += DPU_STAGING_BYTES) {
         const size_t n = size - off < DPU_STAGING_BYTES ? size - off : DPU_STAGING_BYTES;
         kccl_result_t r = dpu_rdma_get(x->rcomm, peer, x->staging, src + off, n);
