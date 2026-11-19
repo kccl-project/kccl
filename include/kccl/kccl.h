@@ -270,6 +270,10 @@ kccl_result_t kccl_allreduce(
  * kccl_comm_exchange_peer_info() — to make the fast path available.  It does
  * not depend on the message size, only on the rank count, so it can be
  * reserved once at bootstrap.
+ *
+ * Host-memory communicators take the fast path only with a plugin that posts
+ * signals (the K-DPU plugin), and with lower size ceilings
+ * (KCCL_HOST_ONESHOT_MAX, KCCL_HOST_TWOSHOT_MAX).
  */
 size_t kccl_allreduce_direct_reserve(int nranks);
 
