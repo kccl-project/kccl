@@ -905,8 +905,8 @@ static kccl_result_t post_write(dr_comm_t* c, int peer, uint64_t src, uint32_t l
     return r;
 }
 
-kccl_result_t dpu_rdma_put(void* vcomm, int peer, const void* src,
-                           void* dst, size_t size) {
+kccl_result_t dpu_rdma_put_part(void* vcomm, int peer, const void* src,
+                                void* dst, size_t size, size_t part_off) {
     dr_mcomm_t* m = vcomm;
     uint32_t lkey[DR_MAX_RAILS];
     for (int i = 0; i < m->nrails; i++) {
@@ -919,15 +919,22 @@ kccl_result_t dpu_rdma_put(void* vcomm, int peer, const void* src,
     /* WR-sized pieces go to the rails in turn, so that all carry data at once. */
     const uint32_t wr = m->rail[0]->wr_bytes;
     size_t off = 0;
-    for (int k = 0; off < size; k++) {
-        const uint32_t len = (uint32_t)(size - off < wr ? size - off : wr);
-        const int i = k % m->nrails;
+    while (off < size) {
+        const size_t at = part_off + off;
+        const size_t piece_end = (at / wr + 1) * wr - part_off;
+        const uint32_t len = (uint32_t)((size < piece_end ? size : piece_end) - off);
+        const int i = (int)((at / wr) % (size_t)m->nrails);
         kccl_result_t r = post_write(m->rail[i], peer, (uint64_t)(uintptr_t)src + off,
                                      lkey[i], (uint64_t)(uintptr_t)dst + off, len);
         if (r != KCCL_SUCCESS) return r;
         off += len;
     }
     return KCCL_SUCCESS;
+}
+
+kccl_result_t dpu_rdma_put(void* vcomm, int peer, const void* src,
+                           void* dst, size_t size) {
+    return dpu_rdma_put_part(vcomm, peer, src, dst, size, 0);
 }
 
 /* Collectives do not read remotely; one rail is enough. */
@@ -1041,6 +1048,49 @@ kccl_result_t dpu_rdma_flush(void* vcomm, int peer) {
     }
     for (int i = 0; r == KCCL_SUCCESS && i < m->nrails; i++)
         r = drain(m->rail[i], peer, 0, WR_FENCE);
+    if (r != KCCL_SUCCESS && r != KCCL_ERR_INVALID_ARGUMENT) abort_sends(m);
+    return r;
+}
+
+_Static_assert(DR_MAX_RAILS <= DPU_RDMA_MAX_RAILS, "dpu_rdma_mark_t too small");
+
+void dpu_rdma_mark(void* vcomm, int peer, dpu_rdma_mark_t* mark) {
+    dr_mcomm_t* m = vcomm;
+    memset(mark, 0, sizeof(*mark));
+    if (peer < 0 || peer >= m->rail[0]->nranks) return;
+    for (int i = 0; i < m->nrails; i++) mark->posted[i] = m->rail[i]->posted[peer];
+}
+
+/* Wait until every WR to peer up to the seq-th has completed.  A signaled WR
+ * completes those posted before it; post one if none in flight does. */
+static kccl_result_t wait_posted(dr_comm_t* c, int peer, uint64_t seq) {
+    if (c->retired[peer] >= seq) return KCCL_SUCCESS;
+    const uint64_t* mk = &c->marks[(size_t)peer * DR_SQ_DEPTH];
+    if (c->inflight[peer] == 0 || mk[c->inflight[peer] - 1] < seq) {
+        struct ibv_sge sge;
+        struct ibv_send_wr wr = {
+            .wr_id = WR_ID(peer, WR_FENCE), .opcode = IBV_WR_RDMA_WRITE,
+            .send_flags = IBV_SEND_SIGNALED,
+        };
+        sig_byte_wr(c, peer, &wr, &sge);
+        kccl_result_t r = post_send(c, peer, &wr);
+        if (r != KCCL_SUCCESS) return r;
+        if (c->retired[peer] >= seq) return KCCL_SUCCESS;
+    }
+    /* Marks are in posting order; retiring the first one at or past seq
+     * retires everything up to seq. */
+    int j = 0;
+    while (mk[j] < seq) j++;
+    return drain(c, peer, c->inflight[peer] - (j + 1), WR_FENCE);
+}
+
+kccl_result_t dpu_rdma_wait_mark(void* vcomm, int peer, const dpu_rdma_mark_t* mark) {
+    dr_mcomm_t* m = vcomm;
+    kccl_result_t r = KCCL_SUCCESS;
+    for (int i = 0; r == KCCL_SUCCESS && i < m->nrails; i++) {
+        r = check_peer(m->rail[i], peer);
+        if (r == KCCL_SUCCESS) r = wait_posted(m->rail[i], peer, mark->posted[i]);
+    }
     if (r != KCCL_SUCCESS && r != KCCL_ERR_INVALID_ARGUMENT) abort_sends(m);
     return r;
 }
