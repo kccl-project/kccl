@@ -135,7 +135,8 @@ static inline kccl_result_t dpu_rdma_quiesce(void* c) {
     (void)c; return KCCL_ERR_NOT_SUPPORTED;
 }
 static inline void dpu_rdma_mark(void* c, int p, dpu_rdma_mark_t* m) {
-    (void)c; (void)p; (void)m;
+    (void)c; (void)p;
+    for (int i = 0; i < DPU_RDMA_MAX_RAILS; i++) m->posted[i] = 0;
 }
 static inline kccl_result_t dpu_rdma_wait_mark(void* c, int p, const dpu_rdma_mark_t* m) {
     (void)c; (void)p; (void)m; return KCCL_ERR_NOT_SUPPORTED;
