@@ -134,7 +134,7 @@ for i in "${!NELEMS[@]}"; do
     # job's GPU/IB teardown overlaps the next job's start-up and the same
     # configuration measures up to 3x slower (128 MB: 4.7 vs 15.6 GB/s).
     out=""
-    for try in 1 2; do
+    for _ in 1 2; do
         sleep "${KCCL_GAP:-4}"
         out=$(timeout 300 mpirun -np 8 --hostfile "$HOSTFILE" \
                 --map-by ppr:4:node --bind-to none \

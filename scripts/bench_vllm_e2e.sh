@@ -198,8 +198,10 @@ fi
 #    status lines with "[bench ...]"; only those and the per-batch rows are shown.
 # ──────────────────────────────────────────────────────────────────────────
 if [ "${SKIP_E2E:-0}" != 1 ]; then
+    # Split whitespace-separated sizes without expanding filename patterns.
+    read -r -a batch_size_args <<< "${BATCH_SIZES//$'\n'/ }"
     SWEEP=(--model "$MODEL" --input-len "$IN_LEN" --output-len "$OUT_LEN"
-           --reps "$REPS" --batch-sizes $BATCH_SIZES)
+           --reps "$REPS" --batch-sizes "${batch_size_args[@]}")
 
     # ── Config A: single node, width $CFG_A_TP.  ASYNC_FLAG keeps A and B on
     #    the same harness on both engine generations -- see where it is set

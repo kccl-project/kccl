@@ -82,9 +82,18 @@ run() {  # run <name> <command...>; one log per stage, never stops the campaign
     stamp "END   $name rc=$?"
 }
 clean_shm() {  # stale /dev/shm segments from an aborted CPU run block the next one
-    ls /dev/shm 2>/dev/null | grep -i kccl | xargs -r -I{} rm -f /dev/shm/{}
+    local shm_path
+    for shm_path in /dev/shm/*; do
+        case "${shm_path##*/}" in
+            *[kK][cC][cC][lL]*) rm -f -- "$shm_path" ;;
+        esac
+    done
     ssh -o BatchMode=yes "$PEER" \
-        'ls /dev/shm 2>/dev/null | grep -i kccl | xargs -r -I{} rm -f /dev/shm/{}' 2>/dev/null
+        'for shm_path in /dev/shm/*; do
+            case "${shm_path##*/}" in
+                *[kK][cC][cC][lL]*) rm -f -- "$shm_path" ;;
+            esac
+        done' 2>/dev/null
 }
 stop_ray() {  # a leftover worker holds GPU memory and fails the next engine
     "$VENV/bin/ray" stop --force >/dev/null 2>&1

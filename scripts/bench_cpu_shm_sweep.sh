@@ -80,7 +80,7 @@ if [ "$MODE" = inter ]; then
     # openib is deprecated in Open MPI 4.1 and removed in 5.0; on a system
     # with UCX, use UCX instead.  tcp is kept for comparison.
     case "${KCCL_INTER_BTL:-openib}" in
-        openib) INTER_MCA=(--mca btl openib,vader,self
+        openib) INTER_MCA=(--mca btl "openib,vader,self"
                            --mca btl_openib_allow_ib 1) ;;
         tcp)    INTER_MCA=()
                 [ -n "$TCP_IF" ] && INTER_MCA=(--mca btl_tcp_if_include "$TCP_IF") ;;
@@ -160,7 +160,7 @@ for i in "${!NELEMS[@]}"; do
     # taken under the same conditions.
     REPS="${KCCL_REPS:-1}"
     rep_k=(); rep_m=(); rep_ku=(); rep_mu=(); rep_st=()
-    for rep in $(seq 1 "$REPS"); do
+    for _ in $(seq 1 "$REPS"); do
         out=""
         for attempt in 1 2; do
             # Gap between consecutive mpirun launches.  Without it the

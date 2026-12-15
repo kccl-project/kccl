@@ -89,7 +89,7 @@ WARMUP="${KCCL_WARMUP:-20}"
 
 mkdir -p "$CSV_DIR"
 
-GRN='\033[0;32m'; YEL='\033[1;33m'; RED='\033[0;31m'; NC='\033[0m'
+GRN='\033[0;32m'; YEL='\033[1;33m'; NC='\033[0m'
 ok()   { echo -e "${GRN}[OK]${NC}   $*"; }
 warn() { echo -e "${YEL}[!!]${NC}   $*"; }
 step() { echo ""; echo "════ $* ════"; }

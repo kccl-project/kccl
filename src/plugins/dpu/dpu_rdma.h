@@ -33,6 +33,10 @@ static inline int dpu_huge_pages_enabled(void) {
     return !(e && *e == '0');
 }
 
+/* The writes posted to one peer up to some point, per rail. */
+#define DPU_RDMA_MAX_RAILS 4
+typedef struct { uint64_t posted[DPU_RDMA_MAX_RAILS]; } dpu_rdma_mark_t;
+
 #ifdef KCCL_DPU_HAVE_RDMA
 
 #define DPU_RDMA_API __attribute__((visibility("hidden")))
@@ -62,6 +66,11 @@ DPU_RDMA_API kccl_result_t dpu_rdma_expose(void* vcomm, void* ptr, size_t size, 
  * in the peer's window. */
 DPU_RDMA_API kccl_result_t dpu_rdma_put(void* vcomm, int peer, const void* src,
                                           void* dst, size_t size);
+/* As put(), for the part at offset off of a larger put: every byte takes
+ * the rail it would take in one put() of the whole, so a later write to the
+ * same address uses the same rail and lands after this one. */
+DPU_RDMA_API kccl_result_t dpu_rdma_put_part(void* vcomm, int peer, const void* src,
+                                             void* dst, size_t size, size_t off);
 DPU_RDMA_API kccl_result_t dpu_rdma_get(void* vcomm, int peer, void* dst,
                                           const void* src, size_t size);
 DPU_RDMA_API kccl_result_t dpu_rdma_signal(void* vcomm, int peer);
@@ -71,6 +80,12 @@ DPU_RDMA_API kccl_result_t dpu_rdma_signal_post(void* vcomm, int peer);
 DPU_RDMA_API kccl_result_t dpu_rdma_flush(void* vcomm, int peer);
 DPU_RDMA_API kccl_result_t dpu_rdma_signal_count(void* vcomm, int peer, uint64_t* count);
 DPU_RDMA_API kccl_result_t dpu_rdma_quiesce(void* vcomm);
+/* mark() records the writes posted to peer so far; wait_mark() returns once
+ * they have completed, so their source may be reused.  A zero entry waits
+ * for nothing on that rail. */
+DPU_RDMA_API void          dpu_rdma_mark(void* vcomm, int peer, dpu_rdma_mark_t* mark);
+DPU_RDMA_API kccl_result_t dpu_rdma_wait_mark(void* vcomm, int peer,
+                                              const dpu_rdma_mark_t* mark);
 DPU_RDMA_API void          dpu_rdma_dump(void* vcomm, int peer);
 
 #else
@@ -96,6 +111,10 @@ static inline kccl_result_t dpu_rdma_expose(void* c, void* p, size_t s, void* mh
 static inline kccl_result_t dpu_rdma_put(void* c, int p, const void* s, void* d, size_t n) {
     (void)c; (void)p; (void)s; (void)d; (void)n; return KCCL_ERR_NOT_SUPPORTED;
 }
+static inline kccl_result_t dpu_rdma_put_part(void* c, int p, const void* s, void* d,
+                                              size_t n, size_t off) {
+    (void)c; (void)p; (void)s; (void)d; (void)n; (void)off; return KCCL_ERR_NOT_SUPPORTED;
+}
 static inline kccl_result_t dpu_rdma_get(void* c, int p, void* d, const void* s, size_t n) {
     (void)c; (void)p; (void)d; (void)s; (void)n; return KCCL_ERR_NOT_SUPPORTED;
 }
@@ -114,6 +133,12 @@ static inline kccl_result_t dpu_rdma_signal_count(void* c, int p, uint64_t* n) {
 static inline void dpu_rdma_dump(void* c, int p) { (void)c; (void)p; }
 static inline kccl_result_t dpu_rdma_quiesce(void* c) {
     (void)c; return KCCL_ERR_NOT_SUPPORTED;
+}
+static inline void dpu_rdma_mark(void* c, int p, dpu_rdma_mark_t* m) {
+    (void)c; (void)p; (void)m;
+}
+static inline kccl_result_t dpu_rdma_wait_mark(void* c, int p, const dpu_rdma_mark_t* m) {
+    (void)c; (void)p; (void)m; return KCCL_ERR_NOT_SUPPORTED;
 }
 
 #endif

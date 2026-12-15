@@ -236,7 +236,7 @@ run_cfg() {
     [ -n "$tls" ] && envs+=(-x UCX_TLS="$tls")
 
     local out=""
-    for attempt in 1 2; do
+    for _ in 1 2; do
         cleanup_shm "$mode"
         # Gap between consecutive mpirun launches.  Without it the previous
         # job's teardown overlaps the next start-up and slows it down or breaks

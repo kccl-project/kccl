@@ -97,6 +97,13 @@ if(TARGET kccl_plugin_dpu)
     target_include_directories(test_dpu_mem_alloc PRIVATE ${CMAKE_SOURCE_DIR}/include)
     add_test(NAME test_dpu_mem_alloc COMMAND test_dpu_mem_alloc)
     set_tests_properties(test_dpu_mem_alloc PROPERTIES TIMEOUT 60)
+
+    add_executable(test_allreduce_direct_dpu test_allreduce_direct_dpu.c)
+    target_link_libraries(test_allreduce_direct_dpu PRIVATE kccl kccl_plugin_dpu Threads::Threads)
+    target_include_directories(test_allreduce_direct_dpu PRIVATE
+        ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src/plugins/dpu)
+    add_test(NAME test_allreduce_direct_dpu COMMAND test_allreduce_direct_dpu)
+    set_tests_properties(test_allreduce_direct_dpu PROPERTIES TIMEOUT 120)
 endif()
 
 # ─────────────────────────────────────────────────────────────────────────────
