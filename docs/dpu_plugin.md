@@ -197,7 +197,22 @@ void* buf = mmap(NULL, sz, PROT_READ | PROT_WRITE,
 if (buf == MAP_FAILED) { /* 예약된 hugepage 부족: 4 KiB 페이지로 대체 */ }
 ```
 
-**코드를 고치지 않을 때** (예: 예제 프로그램): transparent hugepage를 `always`로
+**hugetlb 예약 없이 (transparent hugepage)**: 64 MiB 이상인 버퍼를 2 MiB 경계에
+2 MiB 배수 크기로 할당하고, 처음 쓰기 전에 `madvise(MADV_HUGEPAGE)`를 호출한다.
+`kccl_mem_alloc()`은 64 MiB 이상에서 이렇게 할당한다. THP 설정이 `madvise`나
+`always`여야 한다.
+
+```c
+size_t sz = (bytes + (2UL << 20) - 1) & ~((2UL << 20) - 1);   /* 2 MiB 배수 */
+void* buf = aligned_alloc(2UL << 20, sz);
+madvise(buf, sz, MADV_HUGEPAGE);                               /* 처음 쓰기 전에 */
+```
+
+플러그인은 64 MiB 이상인 버퍼를 등록할 때 이미 쓴 버퍼도 transparent hugepage로
+옮기고(Linux 6.1 이상), 옮기지 못하면 경고를 한 번 출력한다.
+`KCCL_DPU_HUGE_PAGES=0`이면 이 동작을 끈다.
+
+**코드를 고치지 않을 때** (예: 이미 빌드된 프로그램): transparent hugepage를 `always`로
 두면 `malloc`/`aligned_alloc`으로 잡은 큰 버퍼도 2 MiB 페이지를 쓴다. 이 설정은
 호스트의 모든 프로세스에 적용된다.
 

@@ -56,6 +56,7 @@ kccl_dpu_finalize();
 | | `KCCL_DPU_RECV_DEPTH` (receive WRs posted per peer) | 512 |
 | | `KCCL_DPU_SEND_TIMEOUT_MS` | 20000 |
 | | `KCCL_DPU_WR_BYTES` (largest RDMA write per work request) | 262144 |
+| | `KCCL_DPU_HUGE_PAGES` (`0`: leave buffers on their pages; see Large buffers) | 1 |
 
 `kccl_dpu_init(NULL)` reads its options from `KCCL_DPU_OPTS`.
 
@@ -94,10 +95,28 @@ ring step keep several pieces on the wire, so the defaults reach about
 
 ### Large buffers
 
-Back large windows and send buffers with hugetlb pages, 2 MiB or 1 GiB
-(`mmap` with `MAP_HUGETLB`). With 4 KiB pages, address translation in the
-NIC can limit bandwidth for registered buffers of a few hundred MiB and
-more.
+A registered region that contains any 4 KiB page is translated in 4 KiB
+pages by the NIC, which limits bandwidth once a few hundred MiB are in use
+in both directions (two 200 Gb/s ports: about 360 Gb/s AllReduce up to
+128 MiB, about 230 Gb/s from 256 MiB). Either
+
+- allocate windows and send buffers of 64 MiB and more from hugetlb pages,
+  2 MiB or 1 GiB (`mmap` with `MAP_HUGETLB`), or
+- allocate them on 2 MiB boundaries with a size that is a multiple of 2 MiB
+  (`aligned_alloc(2 << 20, n)`) and call `madvise(MADV_HUGEPAGE)` on them
+  before first writing them, so the kernel backs them with transparent huge
+  pages (THP `enabled` set to `madvise` or `always`), or
+- allocate them with `kccl_mem_alloc()`, which does this for 64 MiB and more.
+
+Before registering a buffer of 64 MiB or more that is still on 4 KiB pages,
+the plugin tries to move it to transparent huge pages (`MADV_HUGEPAGE`, then
+`MADV_COLLAPSE`, Linux 6.1 or later) if it covers whole 2 MiB pages, and
+warns once if it stays on 4 KiB pages. This is skipped when THP is turned off
+for the buffer (`MADV_NOHUGEPAGE`) or the process (`PR_SET_THP_DISABLE`). With
+`KCCL_DPU_HUGE_PAGES=0` the plugin does not move buffers or print this
+warning, and
+`kccl_mem_alloc()` returns page-aligned buffers. Check `AnonHugePages` in
+`/proc/<pid>/smaps`.
 
 With 4 KiB pages, start the window on a page boundary (`aligned_alloc`,
 `posix_memalign` or `mmap`, not `malloc`/`calloc`). On some NICs a window

@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <sys/mman.h>
 
 #include <mpi.h>
 
@@ -56,8 +57,14 @@ static int report(const char* name, size_t bytes, int ok) {
     return all_ok;
 }
 
+/* Large buffers on whole 2 MiB pages, marked for huge pages before they are
+ * written; see src/plugins/dpu/README.md, Large buffers. */
 static void* page_alloc(size_t n) {
-    return aligned_alloc(4096, (n + 4095) & ~(size_t)4095);
+    const size_t a = n >= ((size_t)64 << 20) ? (size_t)2 << 20 : 4096;
+    const size_t bytes = (n + a - 1) & ~(a - 1);
+    void* p = aligned_alloc(a, bytes);
+    if (p && a > 4096) (void)madvise(p, bytes, MADV_HUGEPAGE);
+    return p;
 }
 
 int main(int argc, char** argv) {
